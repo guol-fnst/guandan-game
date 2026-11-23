@@ -975,6 +975,37 @@ function policyAction(play: CardPattern | null): string {
 }
 
 /** Finite price for the control resources spent by a physical action. */
+// Reserve room in the shortlist for inexpensive leads before its per-shape cap.
+// Estimate alternatives against the same full hand, including wild declarations.
+export function openingPlanChoices(hand: Card[], level: number, all: CardPattern[], ordered: CardPattern[]) {
+  const flushes = all.filter(p => p.type === PatternType.FlushStraight);
+  const held = getRankCounts(hand);
+  const ordinary = ordered.filter(p => !isBombPattern(p) && controlResourceCost(p, hand, level) === 0
+    && (!flushes.length || flushes.some(f => f.cards.every(c => !p.cards.some(u => u.id === c.id)))));
+  const intact = (p: CardPattern) => p.cards.every(c =>
+    held.get(c.rank)!.length === p.cards.filter(u => u.rank === c.rank).length);
+  const attachmentRank = (p: CardPattern) => p.type === PatternType.TriplePair
+    ? effectiveRank(p.cards.find(c => c.rank !== p.rank)!.rank, level) : 0;
+  const orderedGroups = ordinary.sort((a,b) => Number(intact(b)) - Number(intact(a))
+    || b.cards.length - a.cards.length || a.rank - b.rank || attachmentRank(a) - attachmentRank(b));
+  const estimator = createTurnEstimator(hand, all, performance.now() + 30);
+  const choices = orderedGroups.slice(0, 12).map(play => ({ play, turns: estimator.after(play).turns }));
+  const distinct = new Map<string, CardPattern>();
+  // Keep two different complete groups even if a deadline gives their
+  // residual partitions looser upper bounds. Reserve one slot for speed.
+  for (const { play } of choices.filter(c => intact(c.play))) {
+    const shape = play.type + ':' + play.rank;
+    if (!distinct.has(shape)) distinct.set(shape, play);
+    if (distinct.size === 2) break;
+  }
+  for (const { play } of choices.sort((a,b) => a.turns - b.turns)) {
+    const shape = play.type + ':' + play.rank;
+    if (!distinct.has(shape)) distinct.set(shape, play);
+    if (distinct.size === 3) break;
+  }
+  return [...distinct.values()];
+}
+
 function controlResourceCost(play: CardPattern, hand: Card[], level: number): number {
   const cost = resourceCost(hand, play, level);
   const bombCost = !isBombPattern(play) ? 0
@@ -1030,6 +1061,22 @@ export function enforceTeamStrategy(
   const opening = free && hand.length >= 20 && context
     && context.players.every(p => p.finishRank === null && p.cardCount >= 20)
     && (context.actionHistory || context.recentActions).filter(a => a.action === 'play').length <= 4;
+  if (opening && analysis?.openingPlans?.length && !isBombPattern(proposed)
+    && resourceCost(hand, proposed, level).broken_natural_bombs.length) {
+    const original = proposed;
+    const entry = analysis.candidates[analysisKey(original)];
+    // A complete partition is executable in any lead order. If an intact
+    // group occurs in the original remainder, leading it first preserves
+    // that route even when its own bounded search returned a looser bound.
+    const intact = candidates.find(p => analysis.openingPlans!.includes(analysisKey(p))
+      && entry && (analysis.candidates[analysisKey(p)]?.remainingTurns.turns <= entry.remainingTurns.turns
+        || (entry.partition && entry.partition.length <= entry.remainingTurns.turns
+          && entry.partition.some(group => analysisKey(group) === analysisKey(p))))
+      && !materiallyBetterSimulation(original, p, analysis)
+      && !improvesTrickRoute(analysis.trickForecast?.[analysisKey(p)], analysis.trickForecast?.[analysisKey(original)],
+        analysis.candidates[analysisKey(p)]?.remainingTurns, entry.remainingTurns, 0, controlResourceCost(original, hand, level)));
+    if (intact) proposed = changed(original, intact, 'opening_resource')!;
+  }
   if (opening && !isBombPattern(proposed) && proposed.cards.some(c => isWildCard(c, level))) {
     const naturalHand = hand.filter(c => !isWildCard(c, level));
     const held = getRankCounts(hand);
@@ -1064,6 +1111,7 @@ export function enforceTeamStrategy(
       const protectedIds = isBombPattern(proposed)
         ? new Set(proposed.cards.map(card => card.id)) : undefined;
       const conservesControl = (play: CardPattern) => !isBombPattern(play)
+        && !rankBombChanges(hand, play).length
         && (protectedIds || play.cards.length >= proposed!.cards.length
           || (highTriple(proposed!) && play.cards.every(c => c.rank !== proposed!.rank
             && hand.filter(held => held.rank === c.rank).length === play.cards.filter(used => used.rank === c.rank).length)))
@@ -1537,6 +1585,9 @@ export async function findSmartPlay(
   const routeKeys = new Set(buildTeamRoutes(hand, allPlays, completeCompressed.plays,
     isFreePlay ? null : lastPattern, currentLevel, context, {}, generateLegalPlays)
     .flatMap(route => route.actionKey ? [route.actionKey] : []));
+  const openingPlans = isFreePlay && hand.length >= 20 && context?.players.every(p => p.cardCount >= 20)
+    ? openingPlanChoices(hand, currentLevel, allPlays, completeCompressed.plays) : [];
+  for (const play of openingPlans) routeKeys.add(analysisKey(play));
   const largeDeal = context && (hand.length > 10 || context.players.reduce((n, seat) => n + seat.cardCount, 0) > 24);
   const earlyForecast = largeDeal ? forecastTrick(hand, completeCompressed.plays, isFreePlay ? null : lastPattern,
     currentLevel, context, generateLegalPlays, performance.now() + 150) : undefined;
@@ -1573,6 +1624,7 @@ export async function findSmartPlay(
     hand, allPlays, legalPlays, isFreePlay ? null : lastPattern,
     currentLevel, context, findBestPlay, { generateReplies: generateLegalPlays },
   );
+  analysis.openingPlans = openingPlans.map(analysisKey);
   if (context && analysis.simulation.samples < 8) {
     analysis.trickForecast = largeDeal ? earlyForecast : forecastTrick(hand, legalPlays, isFreePlay ? null : lastPattern,
       currentLevel, context, generateLegalPlays, performance.now() + 150);

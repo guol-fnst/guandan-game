@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/types';
 import { createDeck } from './card';
+import { openingPlanChoices, compressCandidatesForModel } from './ai';
 import { findBestPlay, generateLegalPlays, findSmartPlay, enforceTeamStrategy, finalizeAiDecision, limitModelCandidates, removeWastefulWildRealizations, groundStrategyPlan, pruneOpeningWildLeads } from './ai';
 import type { DecisionAnalysis } from './aiAnalysis';
 import {
@@ -1551,6 +1552,38 @@ test('ready exit keeps the reply when matched forecasts show it prevents an enem
   assert.equal(enforceTeamStrategy(reply, [reply], hand, last, false, 2, context, analysis), reply);
   analysis.trickForecast![analysisKey(reply)].samples = 4;
   assert.equal(enforceTeamStrategy(reply, [reply], hand, last, false, 2, context, analysis), null);
+});
+
+test('a concrete opening partition can be reordered without breaking four sevens', () => {
+  const ids = new Set([52,29,51,37,91,10,36,49,103,35,34,33,46,19,73,32,5,59,44,98,30,28,1,55,14,26,39]);
+  const deck = createDeck(), hand = deck.filter(c => ids.has(c.id));
+  const rest = deck.filter(c => !ids.has(c.id));
+  const ctx = contextFor([hand, rest.slice(0,27), rest.slice(27,54), rest.slice(54)]);
+  const all = generateLegalPlays(hand, 5);
+  const run = all.find(p => p.type === PatternType.ConsecutivePair && p.rank === 9)!;
+  const fullHouse = all.find(p => p.type === PatternType.TriplePair && p.rank === 3
+    && p.cards.filter(c => c.rank === 2).length === 2)!;
+  const used = new Set([...run.cards, ...fullHouse.cards].map(c => c.id));
+  const partition = [fullHouse, ...all.filter(p => p.type === PatternType.Single && !used.has(p.cards[0].id))];
+  const turns = partition.length;
+  const analysis: DecisionAnalysis = { handTurns: { turns: turns + 1, exact: false },
+    candidates: { [analysisKey(run)]: { remainingTurns: { turns, exact: false }, partition },
+      [analysisKey(fullHouse)]: { remainingTurns: { turns: turns + 2, exact: false } } },
+    simulation: { status: 'not_endgame', samples: 0, elapsedMs: 0 }, openingPlans: [analysisKey(fullHouse)] };
+  assert.equal(enforceTeamStrategy(run, [run, fullHouse], hand, null, true, 5, ctx, analysis), fullHouse);
+});
+
+test('five-K replay retains a natural 88855 opening with a disjoint straight flush', () => {
+  const ids = new Set([14,68,12,25,11,65,37,91,50,36,49,22,21,7,33,6,45,99,18,4,30,3,29,28,0,26,39]);
+  const hand = createDeck().filter(c => ids.has(c.id));
+  const all = generateLegalPlays(hand, 3);
+  const plans = openingPlanChoices(hand, 3, all, compressCandidatesForModel(all, 3).plays);
+  const lead = plans.find(p => p.type === PatternType.TriplePair && p.rank === 8
+    && p.cards.filter(c => c.rank === 5).length === 2);
+  assert.ok(lead);
+  const remaining = hand.filter(c => !lead.cards.some(used => used.id === c.id));
+  assert.equal(remaining.filter(c => c.rank === 13).length, 5);
+  assert.ok(generateLegalPlays(remaining, 3).some(p => p.type === PatternType.FlushStraight));
 });
 
 test('a partition witness preserves physical cards even when the search budget expires', () => {

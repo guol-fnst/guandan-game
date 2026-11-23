@@ -122,6 +122,7 @@ export interface SampleResult {
 }
 
 export interface DecisionAnalysis {
+  openingPlans?: string[];
   trickForecast?: Record<string, TrickForecast>;
   teamLeadForecast?: Record<string, TrickForecast>;
   twoTricks?: Record<string, TwoTrickForecast>;

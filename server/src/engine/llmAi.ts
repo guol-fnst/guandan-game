@@ -274,6 +274,8 @@ function compactActionGroups(
   return options.map((option, actionId) => {
     const key = analysisKey(option);
     const cost = describeActionCost(option, hand, currentLevel, held);
+    const entry = analysis?.candidates[key];
+    const { partition, ...evaluation } = entry || {};
     return {
       action_id: actionId, type: option.type, declared_rank: option.rank,
       cards: option.cards.map(card => ({ id: card.id, card: cardDisplayName(card) })),
@@ -284,7 +286,9 @@ function compactActionGroups(
         Array.isArray(value) ? value.length > 0 : Boolean(value))),
       two_tricks: analysis?.twoTricks?.[key],
       next_cycle: analysis?.trickForecast?.[key],
-      analysis: analysis?.candidates[key],
+      analysis: entry ? evaluation : undefined,
+      cpu_residual_groups: analysis?.openingPlans?.includes(key)
+        ? partition?.map(group => describePattern(group)) : undefined,
     };
   });
 }
