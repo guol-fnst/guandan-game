@@ -47,6 +47,8 @@ export class GameRoom {
   private consecutiveDoubles: [number, number] = [0, 0];
   aiModelSelection: AiModelSelection;
   aiUseLLM: boolean;
+  /** Set while an empty room is kept alive for disconnected players to rejoin. */
+  emptyRoomCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     name: string,
@@ -71,12 +73,15 @@ export class GameRoom {
     const existingIdx = this.players.findIndex(p => p.id === id);
     if (existingIdx >= 0) {
       const existing = this.players[existingIdx];
+      const wasTrusteed = this.isTrusteed(existing);
       existing.name = name;
       existing.level = level;
       existing.socket = socket;
       existing.isAI = isAI;
       if (!this.state || this.state.phase === GamePhase.Waiting) {
         this.syncWaitingState();
+      } else if (wasTrusteed) {
+        this.resumeHumanControl(id);
       }
       return this.seatAssignments.indexOf(id);
     }
@@ -104,6 +109,10 @@ export class GameRoom {
     if (!isWaiting) {
       // Seats, teams and finish rankings must remain stable throughout a match.
       player.socket = null;
+      // The disconnected seat falls under AI trusteeship until the player
+      // reconnects, so the table never stalls on the 90-second watchdog.
+      this.broadcastState();
+      this.handOverToTrustee(player.id);
       return true;
     }
     this.players = this.players.filter(p => p.id !== id);
@@ -120,6 +129,53 @@ export class GameRoom {
 
   getConnectedHumanCount(): number {
     return this.players.filter(player => !player.isAI && player.socket).length;
+  }
+
+  /** A human seat without a live socket is temporarily played by the room AI. */
+  private isTrusteed(player: { isAI: boolean; socket: any } | undefined): boolean {
+    return !!player && !player.isAI && !player.socket;
+  }
+
+  /** Hand the disconnected player's pending action to the AI right away. */
+  private handOverToTrustee(playerId: string) {
+    if (!this.state) return;
+    if (this.state.phase === GamePhase.Playing) {
+      const playerIdx = this.players.findIndex(p => p.id === playerId);
+      // Transfer the pending turn to the trustee immediately.
+      if (playerIdx === this.state.currentPlayerIndex) this.startTurn();
+    } else if (this.state.phase === GamePhase.ReturnTribute) {
+      const exchange = this.state.tributeExchanges.find(item => item.returnCard === null);
+      if (!exchange || exchange.toPlayerId !== playerId) return;
+      if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+      this.state.actionDeadline = null;
+      this.broadcastState();
+      this.turnTimer = setTimeout(() => this.autoReturnTribute(exchange), 350);
+    }
+  }
+
+  /** Give a reconnected player back control of their seat and pending turn. */
+  private resumeHumanControl(playerId: string) {
+    if (!this.state) return;
+    if (this.state.phase === GamePhase.Playing) {
+      const playerIdx = this.players.findIndex(p => p.id === playerId);
+      if (playerIdx === this.state.currentPlayerIndex) {
+        this.startTurn();
+        this.emitHandToPlayer(playerId);
+        return;
+      }
+    } else if (this.state.phase === GamePhase.ReturnTribute) {
+      const exchange = this.state.tributeExchanges.find(item => item.returnCard === null);
+      if (exchange && exchange.toPlayerId === playerId) {
+        if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+        this.state.actionDeadline = Date.now() + RETURN_TRIBUTE_TIMEOUT;
+        this.broadcastState();
+        this.emitHandToPlayer(playerId);
+        this.turnTimer = setTimeout(() => this.autoReturnTribute(exchange), RETURN_TRIBUTE_TIMEOUT);
+        return;
+      }
+    }
+    this.broadcastState();
+    this.emitHandToPlayer(playerId);
   }
 
   getPlayerCount(): number {
@@ -202,6 +258,10 @@ export class GameRoom {
     if (this.turnTimer) {
       clearTimeout(this.turnTimer);
       this.turnTimer = null;
+    }
+    if (this.emptyRoomCleanupTimer) {
+      clearTimeout(this.emptyRoomCleanupTimer);
+      this.emptyRoomCleanupTimer = null;
     }
     this.state = null;
   }
@@ -536,11 +596,15 @@ export class GameRoom {
 
     const recipientIndex = this.players.findIndex(player => player.id === exchange.toPlayerId);
     const recipient = this.players[recipientIndex];
+    const trusteed = this.isTrusteed(recipient);
     this.state.currentPlayerIndex = recipientIndex;
-    this.state.actionDeadline = recipient.isAI ? null : Date.now() + RETURN_TRIBUTE_TIMEOUT;
+    this.state.actionDeadline = recipient.isAI || trusteed ? null : Date.now() + RETURN_TRIBUTE_TIMEOUT;
     this.broadcastState();
     if (recipient.isAI) {
       setTimeout(() => this.autoReturnTribute(exchange), 350);
+    } else if (trusteed) {
+      // Route through turnTimer so a reconnect can cancel the auto-return.
+      this.turnTimer = setTimeout(() => this.autoReturnTribute(exchange), 350);
     } else {
       this.turnTimer = setTimeout(() => this.autoReturnTribute(exchange), RETURN_TRIBUTE_TIMEOUT);
     }
@@ -598,17 +662,16 @@ export class GameRoom {
     const generation = ++this.turnGeneration;
     this.preparedPlay = undefined;
     if (this.turnTimer) clearTimeout(this.turnTimer);
+    this.turnTimer = null;
 
     const currentPlayer = this.players[this.state.currentPlayerIndex];
-    this.state.actionDeadline = Date.now() + TURN_TIMEOUT;
+    this.state.actionDeadline = null;
     this.broadcastState();
-    if (currentPlayer.isAI) {
-      // Keep the same watchdog for every player. aiPlay snapshots the state,
-      // so a delayed model response is ignored after this timeout advances it.
+    // A disconnected human's seat is temporarily played by the room AI.
+    if (currentPlayer.isAI || this.isTrusteed(currentPlayer)) {
+      // Only automated seats need a fallback when a model stalls.
       this.turnTimer = setTimeout(() => this.handleTimeout(), TURN_TIMEOUT);
       setTimeout(() => { if (this.turnGeneration === generation) void this.aiPlay(); }, 500);
-    } else {
-      this.turnTimer = setTimeout(() => this.handleTimeout(), TURN_TIMEOUT);
     }
   }
 
@@ -1043,12 +1106,9 @@ export class GameRoom {
   private handleTimeout() {
     if (!this.state) return;
     const player = this.players[this.state.currentPlayerIndex];
-    if (player.isAI || !this.state.lastPlay) {
-      ++this.turnGeneration;
-      if (!this.executePreparedPlay()) void this.aiPlay(false);
-      return;
-    }
-    this.handlePass(player.id);
+    if (!player.isAI && !this.isTrusteed(player)) return;
+    ++this.turnGeneration;
+    if (!this.executePreparedPlay()) void this.aiPlay(false);
   }
 
   private executePreparedPlay(): boolean {
@@ -1071,12 +1131,17 @@ export class GameRoom {
     this.state.spectators = this.getSpectatorList();
     this.state.teamLevels = [...this.teamLevels];
     this.state.leadingTeam = this.leadingTeam;
-    const publicState = { ...this.state, players: this.state.players.map(player => ({
-      ...player,
-      cardCount: this.reportedCounts.has(player.id) || this.rankings.some(rank => rank.playerId === player.id)
-        ? (this.hands.get(player.id)?.length || 0) : -1,
-      reportedCardCount: this.reportedCounts.get(player.id),
-    })) };
+    const publicState = { ...this.state, players: this.state.players.map(player => {
+      const live = this.players.find(p => p.id === player.id);
+      return {
+        ...player,
+        isOnline: live ? live.isAI || !!live.socket : player.isOnline,
+        isTrustee: live ? this.isTrusteed(live) : false,
+        cardCount: this.reportedCounts.has(player.id) || this.rankings.some(rank => rank.playerId === player.id)
+          ? (this.hands.get(player.id)?.length || 0) : -1,
+        reportedCardCount: this.reportedCounts.get(player.id),
+      };
+    }) };
     this.emitToAll('game_state', publicState);
     this.emitSpectatorHands();
   }

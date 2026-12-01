@@ -9,6 +9,10 @@ import PlayArea, { PlayerAction } from '../components/PlayArea';
 
 import SpectatorHand from '../components/SpectatorHand';
 import CardComponent from '../components/CardComponent';
+import {
+  isSoundEnabled, setSoundEnabled, unlockSound,
+  playYourTurn, playPatternSound, playWin, playLose, playReport,
+} from '../sounds';
 
 type InviteRelation = 'partner' | 'opponent';
 
@@ -21,7 +25,7 @@ export default function GameRoom() {
   const requiresRelationChoice = searchParams.get('invite') === '1' && !!inviteInviterId && !spectatorMode;
   const navigate = useNavigate();
   const location = useLocation();
-  const { userId, isLoggedIn, logout } = useAuthStore();
+  const { userId, isLoggedIn, token, logout } = useAuthStore();
   const {
     gameState, setGameState, mySeatIndex, setMySeatIndex,
     myCards, setMyCards, selectedCardIds, toggleCardSelection, toggleCardStackSelection, clearSelection,
@@ -35,6 +39,14 @@ export default function GameRoom() {
     const next = !landscapeMode;
     setLandscapeMode(next);
     try { localStorage.setItem('guandan-landscape', next ? '1' : '0'); } catch { /* Storage is optional. */ }
+  };
+
+  const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
+  const toggleSound = () => {
+    const next = !soundOn;
+    setSoundEnabled(next);
+    setSoundOn(next);
+    if (next) unlockSound();
   };
 
   const [playerActions, setPlayerActions] = useState<Record<string, PlayerAction>>({});
@@ -55,6 +67,7 @@ export default function GameRoom() {
   const [preferredRelation, setPreferredRelation] = useState<InviteRelation | null>(null);
   const [relationPromptOpen, setRelationPromptOpen] = useState(requiresRelationChoice);
   const [relationError, setRelationError] = useState('');
+  const [startingNextRound, setStartingNextRound] = useState(false);
 
   const buildShareUrl = () => {
     const url = new URL(`game/${encodeURIComponent(roomId || '')}`, new URL(import.meta.env.BASE_URL, window.location.origin));
@@ -118,32 +131,11 @@ export default function GameRoom() {
   useEffect(() => {
     const socket = getSocket();
     if (!socket || !isLoggedIn) return;
-    let audio: AudioContext | undefined;
-    const unlockSound = () => {
-      try {
-        audio ??= new AudioContext();
-        void audio.resume().catch(() => {});
-      } catch { /* Visual reports remain available if audio is unsupported. */ }
-    };
     const onReport = ({ playerId, count }: { playerId: string; count: number }) => {
       if (count <= 0) return;
       const player = useGameStore.getState().gameState?.players.find(p => p.id === playerId);
       setReportNotice(`${player?.name || '玩家'}${count === 1 ? '报单' : count === 2 ? '报双' : '报牌'}：剩余 ${count} 张`);
-      if (!audio || audio.state !== 'running') return;
-      const now = audio.currentTime;
-      [660, 880].forEach((frequency, index) => {
-        const tone = audio!.createOscillator();
-        const volume = audio!.createGain();
-        const start = now + index * 0.17;
-        tone.frequency.value = frequency;
-        volume.gain.setValueAtTime(0, start);
-        volume.gain.linearRampToValueAtTime(0.12, start + 0.015);
-        volume.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
-        tone.connect(volume);
-        volume.connect(audio!.destination);
-        tone.start(start);
-        tone.stop(start + 0.15);
-      });
+      playReport();
     };
     const clearReport = () => setReportNotice('');
     window.addEventListener('pointerdown', unlockSound);
@@ -155,7 +147,6 @@ export default function GameRoom() {
       window.removeEventListener('keydown', unlockSound);
       socket.off('card_count_report', onReport);
       socket.off('game_started', clearReport);
-      if (audio) void audio.close().catch(() => {});
     };
   }, [roomId, spectatorMode, isLoggedIn]);
 
@@ -173,9 +164,7 @@ export default function GameRoom() {
 
   useEffect(() => {
     const deadline = gameState?.actionDeadline;
-    const hasTimedAction = gameState?.phase === GamePhase.Playing
-      || gameState?.phase === GamePhase.ReturnTribute;
-    if (!deadline || !hasTimedAction) {
+    if (!deadline || gameState?.phase !== GamePhase.ReturnTribute) {
       setActionSecondsLeft(null);
       return;
     }
@@ -198,13 +187,20 @@ export default function GameRoom() {
     const socket = getSocket();
     if (!socket) return;
 
-    if (!requiresRelationChoice || preferredRelation) {
+    const joinCurrentRoom = () => {
+      if (requiresRelationChoice && !preferredRelation) return;
+      // A Socket.IO reconnect creates a fresh server-side socket. Re-authenticate
+      // and join again so the room can restore this seat instead of leaving the
+      // client on the last card it saw before the disconnect.
+      if (token) socket.emit('auth_token', { token });
       socket.emit(spectatorMode ? 'join_spectator' : 'join_room', {
         roomId,
         inviterId: preferredRelation ? inviteInviterId : undefined,
         preferredRelation: preferredRelation || undefined,
       });
-    }
+    };
+    socket.on('connect', joinCurrentRoom);
+    if (socket.connected) joinCurrentRoom();
 
     const onGameState = (state: GameState) => {
       setPasswordPromptOpen(false);
@@ -216,6 +212,7 @@ export default function GameRoom() {
       if (state.phase !== 'round_end' && state.phase !== 'game_over') {
         setRoundResult(null);
         setReplayOpen(false);
+        setStartingNextRound(false);
       }
       else if (state.roundResult) setRoundResult(state.roundResult);
 
@@ -242,6 +239,7 @@ export default function GameRoom() {
       setGameState(state);
       setWaiting(state.phase === 'waiting');
       setPlayerActions({});
+      setStartingNextRound(false);
     };
     socket.on('game_started', onGameStarted);
 
@@ -266,6 +264,7 @@ export default function GameRoom() {
         ...previous,
         [data.playerId]: { type: 'play', pattern: data.pattern },
       }));
+      playPatternSound(data.pattern.type);
     };
     socket.on('player_played', onPlayerPlayed);
 
@@ -285,12 +284,18 @@ export default function GameRoom() {
     const onRoundEnd = (result: RoundResult) => {
       setRoundResult(result);
       setPlayerActions({});
+      const seat = useGameStore.getState().mySeatIndex;
+      if (seat >= 0) {
+        if ((result.matchWinnerTeam ?? result.winnerTeam) === seat % 2) playWin();
+        else playLose();
+      }
     };
     socket.on('round_end', onRoundEnd);
 
 
 
     const onError = (data: { message: string }) => {
+      setStartingNextRound(false);
       if (data.message === '房间密码错误') {
         setPasswordPromptOpen(true);
         setJoinPasswordError(current => current ? '密码错误，请重试' : '该房间需要密码');
@@ -327,6 +332,7 @@ export default function GameRoom() {
     socket.on('spectator_removed', onSpectatorRemoved);
 
     return () => {
+      socket.off('connect', joinCurrentRoom);
       socket.off('game_state', onGameState);
       socket.off('game_started', onGameStarted);
       socket.off('your_cards', onMyCards);
@@ -342,7 +348,7 @@ export default function GameRoom() {
       socket.off('hint_result', onHintResult);
       socket.off('spectator_removed', onSpectatorRemoved);
     };
-  }, [roomId, spectatorMode, isLoggedIn, userId, location.pathname, location.search,
+  }, [roomId, spectatorMode, isLoggedIn, userId, token, location.pathname, location.search,
     requiresRelationChoice, inviteInviterId, preferredRelation]);
 
   useEffect(() => {
@@ -432,6 +438,10 @@ export default function GameRoom() {
   const playerName = (playerId: string) =>
     gameState?.players.find(player => player.id === playerId)?.name || '未知玩家';
 
+  useEffect(() => {
+    if (isMyTurn || isMyReturnTribute) playYourTurn();
+  }, [isMyTurn, isMyReturnTribute]);
+
   const getPlayerForPosition = (posIdx: number): PlayerInfoType | null => {
     if (!gameState) return null;
     const seatIdx = (displaySeatIndex + posIdx) % 4;
@@ -478,7 +488,7 @@ export default function GameRoom() {
             <strong>{isSpectator ? teamBLevel : opponentLevel}<em>级</em></strong>
           </div>
           <div className="duel-score-meta">第 {gameState?.roundNumber || 0} 局 · {isSpectator ? `队伍 ${leadingTeam === 0 ? 'A' : 'B'} 在台` : `${ownIsLeading ? '我方' : '对方'}在台`}</div>
-          {actionSecondsLeft !== null && (
+          {gameState?.phase === GamePhase.ReturnTribute && actionSecondsLeft !== null && (
             <div className="duel-turn-countdown" aria-label={`本回合剩余 ${actionSecondsLeft} 秒`}>
               倒计时 <strong>{actionSecondsLeft}</strong> 秒
             </div>
@@ -501,6 +511,14 @@ export default function GameRoom() {
             <button type="button" className="btn-secondary orientation-toggle"
               aria-pressed={landscapeMode} onClick={toggleLandscape}>
               {landscapeMode ? '竖屏' : '横屏'}
+            </button>
+            <button type="button" className="btn-secondary sound-toggle"
+              aria-pressed={soundOn}
+              aria-label={soundOn ? '关闭音效' : '开启音效'}
+              title={soundOn ? '关闭音效' : '开启音效'}
+              onClick={toggleSound}>
+              <span aria-hidden="true">{soundOn ? '🔊' : '🔇'}</span>
+              <span className="desktop-action-label">音效</span>
             </button>
             <button
               className="btn-danger"
@@ -831,14 +849,15 @@ export default function GameRoom() {
                 <button
                   className="btn-primary"
                   onClick={() => {
-                    setRoundResult(null);
-                    setReplayOpen(false);
+                    if (startingNextRound) return;
+                    setStartingNextRound(true);
                     const socket = getSocket();
                     socket?.emit('start_next_round', { roomId });
                   }}
+                  disabled={startingNextRound}
                   style={{ padding: '10px 30px', fontSize: 15, display: gameState?.phase === 'game_over' ? 'none' : undefined }}
                 >
-                  下一局
+                  {startingNextRound ? '正在开始…' : '下一局'}
                 </button>
                 <button
                   className="btn-danger"

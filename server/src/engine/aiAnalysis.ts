@@ -282,9 +282,14 @@ export function analyzeEndgameRoutes(
   for (const play of allPlays) {
     const mask = maskOf(play);
     const exit = byMask.get(full ^ mask);
-    if (exit && evidence.get(play)?.unbeatable) {
+    const groupedExit = (play.type === PatternType.Triple || play.type === PatternType.TriplePair)
+      && !context?.players.some(p => p.relation === 'partner' && p.finishRank === null && p.cardCount <= 2);
+    const leadProof = exit && (groupedExit
+      ? publicControlEvidence(play, hand, level, context, Infinity, true) : evidence.get(play));
+    if (exit && leadProof && (leadProof.unbeatable || (groupedExit && !leadProof.ordinaryResponsePossible))) {
       routes[analysisKey(play)] = { intent: 'control_then_finish', exit: shape(exit),
-        controlProven: true, sameShapeControl: true, score: 700, caveat: '公开未见牌无法压制控制张，获牌权后余牌可一手走完' };
+        controlProven: leadProof.unbeatable, sameShapeControl: true, score: leadProof.unbeatable ? 700 : 200,
+        caveat: leadProof.unbeatable ? '公开未见牌无法压制控制张，获牌权后余牌可一手走完' : '同型无法压制，若对手不用炸弹，下一手可走完' };
     }
     // Never probe in a shape that may let an opponent finish immediately.
     if (context?.players.some(p => p.relation === 'opponent' && p.finishRank === null
@@ -480,7 +485,7 @@ function abstractPattern(type: PatternType, rank: Rank, length: number): CardPat
  * the proof applies only to responses by a hand of at most that size. */
 export function publicControlEvidence(
   play: CardPattern, hand: Card[], level: number, context?: AiDecisionContext,
-  maxReplyCards = Infinity,
+  maxReplyCards = Infinity, evaluateTripleBody = false,
 ): PublicControlEvidence | null {
   if (!context) return null;
   let contextCache = publicControlCache.get(context);
@@ -488,7 +493,7 @@ export function publicControlEvidence(
     contextCache = new Map();
     publicControlCache.set(context, contextCache);
   }
-  const cacheKey = `${level}:${hand.map(card => card.id).sort((a, b) => a - b).join(',')}:${play.type}:${play.rank}:${play.length}:${maxReplyCards}`;
+  const cacheKey = `${level}:${hand.map(card => card.id).sort((a, b) => a - b).join(',')}:${play.type}:${play.rank}:${play.length}:${maxReplyCards}:${evaluateTripleBody}`;
   if (contextCache.has(cacheKey)) return contextCache.get(cacheKey)!;
   const knowledge = buildPublicKnowledge(hand, context);
   if (!knowledge) {
@@ -533,8 +538,17 @@ export function publicControlEvidence(
         break;
       }
     }
+  } else if (evaluateTripleBody && (play.type === PatternType.Triple || play.type === PatternType.TriplePair)) {
+    // A stronger three-with-two needs a stronger triple body even if both
+    // wings are wild. Ignore wing availability for a conservative bound.
+    for (let rank = Rank.Two; rank <= Rank.Ace; rank++) {
+      if (effectiveRank(rank, level) > effectiveRank(play.rank, level) && canMake(rank, 3)) {
+        ordinaryResponse = true;
+        break;
+      }
+    }
   } else {
-    // Only singles and pairs currently receive a lock bonus. Other shapes need
+    // Other shapes need
     // a complete declaration feasibility proof before they can be certified.
     ordinaryResponse = true;
   }

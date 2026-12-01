@@ -4,6 +4,7 @@ import {
   isWildCard, validWildSubstitutions,
 } from './patterns';
 import { canBeat, isBombPattern } from './compare';
+import { provenHeadsUpPlay } from './headsUp';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
 import type { AiDecisionContext, AiStrategyPlan } from './llmAi';
 import { analyzeDecision, analyzeEndgameRoutes, analysisKey, buildPublicKnowledge, buildTeamPlan, buildTeamRoutes, createTurnEstimator, forecastTrick, forecastTwoTricks, twoTrickGain, decisionTempo, enforceReportedNextPlayerMaximum, passPosition, publicControlEvidence, rankBombChanges, resourceCost, tailControlCost } from './aiAnalysis';
@@ -773,6 +774,19 @@ function enforceNextPlayerReport(
   const nextPlayer = context.players.find(p => p.seatIndex === (context.selfSeatIndex + 1) % 4);
   if (!nextPlayer || nextPlayer.finishRank !== null) return proposed;
   const maximum = enforceReportedNextPlayerMaximum(proposed, candidates, nextPlayer.cardCount, level);
+  if (proposed && maximum && maximum !== proposed && hand && nextPlayer.cardCount === 1) {
+    const knowledge = buildPublicKnowledge(hand, context);
+    if (knowledge) {
+      const known = knowledge.knownBySeat[nextPlayer.seatIndex];
+      const elsewhere = new Set(knowledge.knownBySeat.flat().map(card => card.id));
+      const possible = known.length ? known : knowledge.unseen.filter(card => !elsewhere.has(card.id));
+      const low = effectiveRank(proposed.rank, level), high = effectiveRank(maximum.rank, level);
+      if (possible.length && !possible.some(card => {
+        const rank = effectiveRank(card.rank, level);
+        return rank > low && rank <= high;
+      })) return proposed;
+    }
+  }
   if (!maximum || !hand || maximum === proposed) return maximum;
   const held = getRankCounts(hand);
   const splitRank = maximum.cards.find(c => (held.get(c.rank)?.length || 0) >= 4)?.rank;
@@ -808,6 +822,30 @@ function retainNextPlayerReportMaximum(
   return [...selected.slice(0, -1), strongest];
 }
 
+// Once our partner has finished, taking the next available place gives the
+// team its best remaining score. A public lock followed by a whole-hand exit guarantees it.
+export function guaranteedTeamFinish(
+  hand: Card[], last: CardPattern | null, level: number, context: AiDecisionContext | undefined,
+  all: CardPattern[],
+): CardPattern | null | undefined {
+  if (!context || context.players.find(p => p.relation === 'partner')?.finishRank == null) return;
+  const whole = all.filter(p => p.length === hand.length);
+  const finish = whole.find(p => canBeat(p, last, level));
+  if (finish) return finish;
+  if (whole.length && last && context.lastPlayPlayerIndex === context.partnerSeatIndex
+    && passPosition(context).closesTrick) return null;
+  const opponents = context.players.filter(p => p.relation === 'opponent');
+  const maxReply = Math.max(...opponents.map(p => p.cardCount));
+  const lengths = new Set(all.map(p => p.length));
+  for (const play of all) {
+    if (!lengths.has(hand.length - play.length) || !canBeat(play, last, level)) continue;
+    const used = new Set(play.cards.map(c => c.id));
+    if (!all.some(p => p.length === hand.length - used.size && p.cards.every(c => !used.has(c.id)))) continue;
+    const evidence = publicControlEvidence(play, hand, level, context, maxReply);
+    if (evidence && (evidence.unbeatable || (isBombPattern(play) && !evidence.bombPossible))) return play;
+  }
+}
+
 export function findBestPlay(
   hand: Card[],
   lastPattern: CardPattern | null,
@@ -837,7 +875,9 @@ export function findBestPlay(
     const passScore = scorePass(hand, lastPattern, currentLevel, context);
     if (!proposed || scores.get(proposed)! <= passScore) return null;
   }
-  return proposed;
+  return proposed
+    ? improveEndgameControl(proposed, ordered, hand, lastPattern, isFreePlay, currentLevel, context)
+    : null;
 }
 
 /** Preference order for the human hint UI: the rule-based AI's scoring applied
@@ -962,7 +1002,7 @@ function blocksReportedSingle(
 export const AI_POLICY_PRIORITY = {
   finish: 1000, opening_resource: 900, ready_exit: 800, bomb_structure: 790,
   reported_defence: 780, partner_cooperation: 770, proven_control: 760,
-  economy: 100, control_spend: 100, continuation: 90, urgent_interception: 780, deny_double_win: 780, paired_outcome: 50, team_trick: 45, team_lead: 60, two_tricks: 45, two_trick_position: 45, team_baseline: 45, last_defender: 780,
+  endgame_control: 780, economy: 100, control_spend: 100, continuation: 90, urgent_interception: 780, deny_double_win: 780, paired_outcome: 50, team_trick: 45, team_lead: 60, two_tricks: 45, two_trick_position: 45, team_baseline: 45, last_defender: 780,
 } as const;
 export interface AiPolicyCorrection {
   rule: keyof typeof AI_POLICY_PRIORITY;
@@ -1020,6 +1060,99 @@ function controlResourceCost(play: CardPattern, hand: Card[], level: number): nu
     + cost.broken_natural_bombs.length * 8 + cost.weakened_natural_bombs.length * 3 + bombCost;
 }
 
+function improveEndgameControl(
+  proposed: CardPattern, candidates: CardPattern[], hand: Card[], last: CardPattern | null,
+  free: boolean, level: number, context?: AiDecisionContext, analysis?: DecisionAnalysis,
+): CardPattern {
+  if (!context || proposed.length === hand.length
+    || analysis?.candidates[analysisKey(proposed)]?.endgameRoute?.controlProven) return proposed;
+  const active = context.players.filter(p => p.finishRank === null);
+  const opponents = active.filter(p => p.relation === 'opponent');
+  if (free && proposed.type === PatternType.Single && proposed.rank !== Rank.BigJoker
+    && opponents.length === 2 && opponents.every(p => p.cardCount > 0 && p.cardCount <= 2)) {
+    const maxReply = Math.max(...opponents.map(p => p.cardCount));
+    // Neither opponent can match a three-card group or hold a bomb here.
+    // Keep a publicly safe single, a proven exit, or a stronger team outcome.
+    if (!publicControlEvidence(proposed, hand, level, context, maxReply)?.unbeatable) {
+      const safeGroups = candidates.filter(play => play.length > maxReply && play.length >= 3
+        && !isBombPattern(play) && !rankBombChanges(hand, play).some(change => change.after < 4)
+        && !materiallyBetterSimulation(proposed, play, analysis));
+      const group = safeGroups.sort((a, b) =>
+        controlResourceCost(a, hand, level) - controlResourceCost(b, hand, level)
+        || b.length - a.length)[0];
+      if (group) return group;
+    }
+  }
+  if (!context.actionHistory) return proposed;
+  const next = [1, 2, 3]
+    .map(offset => active.find(p => p.seatIndex === (context.selfSeatIndex + offset) % 4))
+    .find(p => p !== undefined);
+  const rank = (card: { rank: Rank }) => effectiveRank(card.rank, level);
+  const safeAlternative = (play: CardPattern) =>
+    !rankBombChanges(hand, play).some(change => change.after < 4)
+    && !materiallyBetterSimulation(proposed, play, analysis);
+  const opponentCards = (seat: number, count: number) => {
+    const knowledge = buildPublicKnowledge(hand, context);
+    if (!knowledge) return [];
+    const known = knowledge.knownBySeat[seat];
+    if (known.length === count) return known;
+    const elsewhere = new Set(knowledge.knownBySeat.flatMap((cards, owner) =>
+      owner === seat ? [] : cards.map(card => card.id)));
+    return knowledge.unseen.filter(card => !elsewhere.has(card.id));
+  };
+
+  // A higher pair can leave the next opponent with a protected singleton.
+  if (free && proposed.type === PatternType.Pair && next?.relation === 'opponent' && next.cardCount === 3) {
+    const possible = opponentCards(next.seatIndex, next.cardCount);
+    const vulnerablePair = possible.some((a, i) => possible.slice(i + 1).some(b =>
+      (a.rank === b.rank && rank(a) > rank(proposed))
+      || (isWildCard(a, level) && !isJoker(b) && rank(b) > rank(proposed))
+      || (isWildCard(b, level) && !isJoker(a) && rank(a) > rank(proposed))));
+    const remaining = hand.filter(card => !proposed.cards.some(used => used.id === card.id));
+    const canBlockSingle = remaining.some(card => possible.every(enemy => rank(card) >= rank(enemy)));
+    if (vulnerablePair && !canBlockSingle) {
+      const before = analysis?.candidates[analysisKey(proposed)]?.remainingTurns;
+      const single = candidates.find(play => {
+        if (play.type !== PatternType.Single || play.rank < Rank.Queen || rank(play) >= rank({ rank: level })
+          || !safeAlternative(play)) return false;
+        const after = analysis?.candidates[analysisKey(play)]?.remainingTurns;
+        return !before?.exact || !after?.exact || after.turns <= before.turns + 1;
+      });
+      if (single) return single;
+    }
+  }
+
+  // A level card closes ordinary overcalls and makes a short hand use a joker.
+  if (!free && last?.type === PatternType.Single && proposed.type === PatternType.Single
+    && proposed.rank >= Rank.Queen && rank(proposed) < rank({ rank: level })
+    && next?.relation === 'opponent' && next.cardCount >= 3 && next.cardCount <= 4
+    && active.some(p => p.seatIndex === context.lastPlayPlayerIndex && p.relation === 'opponent')) {
+    const levelCard = candidates.find(play => play.type === PatternType.Single && play.rank === level
+      && !isWildCard(play.cards[0], level) && safeAlternative(play));
+    if (levelCard && opponentCards(next.seatIndex, next.cardCount)
+      .some(card => rank(card) > rank(proposed) && rank(card) <= rank(levelCard))) {
+      return levelCard;
+    }
+  }
+
+  const partner = context.players.find(p => p.relation === 'partner');
+  if (free && proposed.length > 1 && !isBombPattern(proposed) && partner?.finishRank === 1) {
+    // The catch-wind lead may last through several uncontested plays.
+    const previousOtherPlay = [...context.actionHistory].reverse().find(action =>
+      action.action === 'play' && action.seatIndex !== context.selfSeatIndex);
+    if (previousOtherPlay?.seatIndex === partner.seatIndex) {
+      const maxReply = Math.max(...active.filter(p => p.relation === 'opponent').map(p => p.cardCount));
+      if (publicControlEvidence(proposed, hand, level, context, maxReply, true)?.unbeatable) return proposed;
+      const joker = candidates.filter(play => play.type === PatternType.Single && isJoker(play.cards[0])
+        && safeAlternative(play)
+        && publicControlEvidence(play, hand, level, context, maxReply)?.ordinaryResponsePossible === false)
+        .sort((a, b) => a.rank - b.rank)[0];
+      if (joker) return joker;
+    }
+  }
+  return proposed;
+}
+
 function canContestWithReadyExit(
   play: CardPattern, level: number, context: AiDecisionContext, analysis?: DecisionAnalysis,
 ): boolean {
@@ -1053,6 +1186,8 @@ export function enforceTeamStrategy(
   if (!proposed) {
     return null;
   }
+  const control = improveEndgameControl(proposed, candidates, hand, last, free, level, context, analysis);
+  if (control !== proposed) return changed(proposed, control, 'endgame_control');
   // Do not break a ready-to-finish hand merely to win one uncertain trick.
   // Catch-wind denial and an opponent about to finish remain valid reasons.
   // Opening ordinary leads must not spend wildcards for a declaration that
@@ -1176,21 +1311,40 @@ export function enforceTeamStrategy(
   // In a quiet contest only the right to lead is at stake. A big reply
   // followed by a long, fragmented hand is not itself a finishing route.
   const afterReply = analysis?.candidates[analysisKey(proposed)]?.remainingTurns;
+  const repeatedLead = context && opponentControlStreak(context) >= 2;
+  const jokerOnLowSingle = last?.type === PatternType.Single && effectiveRank(last.rank, level) <= Rank.Ten
+    && proposed.type === PatternType.Single && isJoker(proposed.cards[0]);
   if (!free && last && context && analysis && leader?.relation === 'opponent' && leader.finishRank === null
-    && context.players.every(p => p.finishRank === null && p.cardCount > 5)
-    && leader.cardCount > 10 && opponentControlStreak(context) < 2 && afterReply && afterReply.turns >= 4
+    // A finished seat cannot take the next trick. Catch-wind is handled
+    // separately when the player who led this trick has already finished.
+    && context.players.every(p => p.finishRank !== null || p.cardCount > 5)
+    && leader.cardCount > 10 && (isBombPattern(proposed) || !repeatedLead || jokerOnLowSingle)
+    && afterReply && afterReply.turns >= 4
     && (isBombPattern(proposed) || proposed.cards.some(c => isJoker(c) || isWildCard(c, level))
       || proposed.cards.filter(c => c.rank === level).length >= 2)
     && !materiallyBetterSimulation(proposed, null, analysis)) {
     const original = proposed;
     const price = controlResourceCost(original, hand, level);
+    // With a long route still ahead, preserving a whole bomb can justify one
+    // additional residual play. Only use this margin for exact partitions.
+    const affordable = (p: CardPattern) => {
+      const after = analysis.candidates[analysisKey(p)]?.remainingTurns;
+      return after && (after.turns <= analysis.handTurns.turns || (isBombPattern(original)
+        && afterReply.turns >= 5 && afterReply.exact && after.exact
+        && controlResourceCost(p, hand, level) === 0 && after.turns <= afterReply.turns + 1));
+    };
     const ordinary = candidates.filter(p => !isBombPattern(p) && canBeat(p, last, level)
       && controlResourceCost(p, hand, level) < price
       && p.cards.every(c => c.rank !== level && !isJoker(c)
         && hand.filter(held => held.rank === c.rank).length === p.cards.filter(used => used.rank === c.rank).length)
-      && (analysis.candidates[analysisKey(p)]?.remainingTurns.turns ?? Infinity) <= analysis.handTurns.turns
-      && !materiallyBetterSimulation(original, p, analysis));
-    const cheaper = orderCandidates(ordinary, hand, level, false, context, analysis)[0];
+      && affordable(p)
+      && !materiallyBetterSimulation(original, p, analysis)
+      && !improvesTrickRoute(analysis.trickForecast?.[analysisKey(p)], analysis.trickForecast?.[analysisKey(original)],
+        analysis.candidates[analysisKey(p)]?.remainingTurns, afterReply, controlResourceCost(p, hand, level), price));
+    const ordered = orderCandidates(ordinary, hand, level, false, context, analysis);
+    const cheaper = jokerOnLowSingle
+      ? ordered.sort((a,b) => effectiveRank(a.rank, level) - effectiveRank(b.rank, level))[0]
+      : ordered[0];
     // A compact attacking hand, or several reserve bombs, can justify taking the lead.
     // A loose joker over a level single can also be our only ordinary takeover.
     const reserves = resourceCost(hand, original, level).remaining_rank_bombs.length;
@@ -1198,7 +1352,10 @@ export function enforceTeamStrategy(
       || (afterReply.turns <= 5 && reserves >= 2));
     const beatsLevel = last.type === PatternType.Single && last.rank === level && original.type === PatternType.Single;
     if (cheaper) proposed = changed(original, cheaper, 'control_spend')!;
-    else if (!reserveAttack && !beatsLevel) return changed(original, null, 'control_spend');
+    else if (!reserveAttack && !beatsLevel && (jokerOnLowSingle || !repeatedLead)
+      && !replyImprovesOnPass(original, hand, level, analysis)) {
+      return changed(original, null, 'control_spend');
+    }
   }
   // The cost belongs to the actual remaining hand, whether the proposed
   // response spends a bomb whole or consumes its cards as an ordinary group.
@@ -1233,10 +1390,64 @@ export function enforceTeamStrategy(
       proposed = changed(proposed, replacement, 'bomb_structure')!;
     }
   }
+  if (free && proposed && hand.length <= 8 && analysis) {
+    const original = proposed;
+    const before = analysis.candidates[analysisKey(original)];
+    // Prefer a direct grouped exit to splitting its body. If a bomb can
+    // interrupt it, keep urgent team plays and superior paired outcomes.
+    const closingLead = candidates.find(play => {
+      if (play.type !== PatternType.Triple && play.type !== PatternType.TriplePair) return false;
+      const route = analysis.candidates[analysisKey(play)]?.endgameRoute;
+      if (route?.intent !== 'control_then_finish' || !route.sameShapeControl) return false;
+      if (!route.controlProven && context?.players.some(p =>
+        p.relation !== 'self' && p.finishRank === null && p.cardCount <= 2)) return false;
+      return !materiallyBetterSimulation(original, play, analysis);
+    });
+    if (closingLead && before?.endgameRoute?.intent === 'control_then_finish') return original;
+    if (closingLead && before?.remainingTurns.exact && before.remainingTurns.turns > 1) {
+      return changed(original, closingLead, 'ready_exit');
+    }
+  }
   const reportAdjusted = enforceNextPlayerReport(proposed, candidates, level, context, hand);
   if (!reportAdjusted) return null;
+  const nextSeat = context ? (context.selfSeatIndex + 1) % 4 : -1;
+  if (free && reportAdjusted.type === PatternType.Pair && context && analysis
+    && context.players.some(p => p.seatIndex === nextSeat && p.relation === 'opponent'
+      && p.finishRank === null && p.cardCount === 2)
+    && !context.players.some(p => p.relation === 'opponent' && p.finishRank === null && p.cardCount === 1)) {
+    const pair = reportAdjusted;
+    const afterPair = analysis.candidates[analysisKey(pair)];
+    const knowledge = buildPublicKnowledge(hand, context);
+    const canExit = () => {
+      if (!knowledge) return false;
+      const known = knowledge.knownBySeat[nextSeat];
+      const elsewhere = new Set(knowledge.knownBySeat.flatMap((cards, seat) => seat === nextSeat ? [] : cards)
+        .map(card => card.id));
+      const pool = knowledge.unseen.filter(card => !elsewhere.has(card.id));
+      // Only two cards can belong to this seat. A wild can complete an
+      // ordinary pair, while joker pairs require two natural jokers.
+      const matches = (a: Card, b: Card) => {
+        if (a.rank === b.rank) return effectiveRank(a.rank, level) > effectiveRank(pair.rank, level);
+        const natural = isWildCard(a, level) ? b : isWildCard(b, level) ? a : undefined;
+        return natural && !isJoker(natural) && effectiveRank(natural.rank, level) > effectiveRank(pair.rank, level);
+      };
+      if (known.length === 2) return matches(known[0], known[1]);
+      return (known.length ? known : pool).some(a => pool.some(b => a.id !== b.id && matches(a, b)));
+    };
+    // A single prevents an immediate two-card exit. Allow one extra turn
+    // for splitting a pair while preserving bombs and measured team results.
+    if (afterPair?.remainingTurns.exact && canExit()) {
+      const single = candidates.find(play => {
+        if (play.type !== PatternType.Single || controlResourceCost(play, hand, level) > controlResourceCost(pair, hand, level)
+          || rankBombChanges(hand, play).some(change => change.after < 4)) return false;
+        const after = analysis.candidates[analysisKey(play)];
+        return after?.remainingTurns.exact && after.remainingTurns.turns <= afterPair.remainingTurns.turns + 1
+          && !(analysis.simulation.status === 'all_deals_policy_rollout' && materiallyBetterSimulation(pair, play, analysis));
+      });
+      if (single) return changed(proposed, single, 'reported_defence');
+    }
+  }
   // Reported-count interception is a strong prior, not a legality rule.
-  // A paired team-outcome comparison can justify retaining a smaller control.
   if (!materiallyBetterSimulation(proposed, reportAdjusted, analysis)) {
     proposed = changed(proposed, reportAdjusted, 'reported_defence')!;
   }
@@ -1411,7 +1622,8 @@ export function finalizeAiDecision(
   // interception, a proven lock or a measured superior team outcome.
   if (free && selected && hand.length <= 12
     && publicControlEvidence(selected, hand, level, context)?.unbeatable !== true
-    && !analysis.candidates[analysisKey(selected)]?.endgameRoute?.controlProven) {
+    && !analysis.candidates[analysisKey(selected)]?.endgameRoute?.controlProven
+    && analysis.candidates[analysisKey(selected)]?.endgameRoute?.intent !== 'control_then_finish') {
     const before = analysis.candidates[analysisKey(selected)];
     const canPlanOwnExit = context && !context.players.some(p =>
       p.relation !== 'self' && p.finishRank === null && p.cardCount <= 2);
@@ -1548,6 +1760,16 @@ export async function findSmartPlay(
   options: DecisionOptions = {},
 ): Promise<CardPattern | null> {
   const allPlays = generateLegalPlays(hand, currentLevel);
+  const winning = guaranteedTeamFinish(hand, isFreePlay ? null : lastPattern, currentLevel, context, allPlays);
+  if (winning !== undefined) {
+    onDecision?.({ source: 'forced', corrected: false, routes: ['guaranteed_team_finish'] });
+    return winning;
+  }
+  const solved = provenHeadsUpPlay(hand, isFreePlay ? null : lastPattern, currentLevel, context, allPlays, generateLegalPlays);
+  if (solved !== undefined) {
+    onDecision?.({ source: 'forced', corrected: false, routes: ['heads_up_forced_finish'] });
+    return solved;
+  }
   const ruleResult = findBestPlay(hand, lastPattern, isFreePlay, currentLevel, context, allPlays);
   let legalPlays = allPlays;
   if (!isFreePlay && lastPattern) {
@@ -1637,7 +1859,19 @@ export async function findSmartPlay(
   }
   legalPlays = orderCandidates(legalPlays, hand, currentLevel, isFreePlay, context, analysis, allPlays);
   equivalentCounts = legalPlays.map(play => equivalentCountByPlay.get(play) || 1);
-  const fallbackResult = (isFreePlay || ruleResult) ? legalPlays[0] || ruleResult : null;
+  const ranked = (isFreePlay || ruleResult) ? legalPlays[0] || ruleResult : null;
+  const initialLead = process.env.GUANDAN_OPENING_PARTITION_PROBE === '1'
+    && isFreePlay && context?.actionHistory?.length === 0;
+  // Any group in the concrete residual partition can be led first with the
+  // same total number of plays. Only promote a low singleton which the route
+  // already leaves isolated, without breaking a natural pair or flush bomb.
+  const partition = ranked && analysis.candidates[analysisKey(ranked)]?.partition;
+  const loose = initialLead && ranked && ranked.length > 1 && partition?.filter(p =>
+    p.type === PatternType.Single && effectiveRank(p.rank, currentLevel) <= Rank.Nine
+    && hand.filter(c => c.rank === p.rank).length === 1
+    && !allPlays.some(f => f.type === PatternType.FlushStraight && f.cards.some(c => c.id === p.cards[0].id)))
+    .sort((a,b) => a.rank - b.rank)[0];
+  const fallbackResult = loose || ranked;
   let corrections: AiPolicyCorrection[] = [];
   const routeGoals = (play: CardPattern | null) => (analysis.teamRoutes || [])
     .filter(route => route.actionKey === (play ? analysisKey(play) : null)).map(route => route.goal);

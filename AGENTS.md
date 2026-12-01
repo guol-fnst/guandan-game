@@ -49,14 +49,18 @@ Uses JSON files at `data/users.json` and `data/records.json` (no native modules 
 ### GameRoom turn flow (where bugs hide)
 
 ```
-startTurn → (AI: setTimeout 500ms → aiPlay → findSmartPlay → playCards | handlePass)
-           → (all players: 90s watchdog; model request: 20s timeout)
+startTurn → (AI or trusteed: setTimeout 500ms → aiPlay → findSmartPlay → playCards | handlePass)
+           → (AI or trusteed: 90s watchdog; connected humans wait indefinitely; model request: 20s timeout)
 
 playCards → advanceTurn → broadcastState → startTurn()  ← MUST call startTurn!
 handlePass → advanceTurn → broadcastState → startTurn()  ← MUST call startTurn!
 ```
 
 **Both `playCards` and `handlePass` must call `startTurn()` after advancing the turn.** Missing this call was the root cause of AI not playing — the next player's timer was never started.
+
+### Disconnect trusteeship (断线托管)
+
+A mid-game disconnect keeps the seat (`socket = null`) and marks it `isTrustee` in broadcasts. `startTurn` routes trusteed seats through the AI path (same 500ms delay), and `removePlayer` immediately hands a pending turn to the AI via `handOverToTrustee`. Rejoining (`addPlayer` → `resumeHumanControl`) bumps `turnGeneration` to abort in-flight AI decisions and resumes an untimed human turn. `join_room` must `broadcastState()` (NOT `syncWaitingState()`) when the game is live, or a rejoin bricks the room. When the last human **disconnects** (not deliberate leave), `RoomManager.scheduleEmptyRoomCleanup` keeps the room alive 5 minutes for rejoin before `destroyRoom`.
 
 ### Room creation flow
 

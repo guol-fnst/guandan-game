@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GameRoom } from '../services/GameRoom';
+import { RoomManager } from '../services/RoomManager';
+import { GamePhase } from '../../../shared/types';
 import { createDeck } from './card';
 import { identifyPattern } from './patterns';
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function setup() {
   const room = new GameRoom('disconnect-test', 'p0');
@@ -10,6 +14,23 @@ function setup() {
   sockets.forEach((socket, i) => room.addPlayer(`p${i}`, `P${i}`, 2, socket));
   room.startGame();
   return { room, sockets };
+}
+
+/** Local-only AI so trusteeship tests never touch the LLM network path. */
+function setupTrusteeRoom(name: string) {
+  const room = new GameRoom(name, 'p0', '', { provider: 'local', model: 'test' }, false);
+  const sockets = Array.from({ length: 4 }, () => {
+    const events: Array<{ event: string; data: any }> = [];
+    return { events, emit(event: string, data: any) { events.push({ event, data }); } };
+  });
+  sockets.forEach((socket, i) => room.addPlayer(`p${i}`, `P${i}`, 2, socket));
+  room.startGame();
+  return { room, sockets };
+}
+
+function lastGameState(socket: { events: Array<{ event: string; data: any }> }) {
+  const states = socket.events.filter(entry => entry.event === 'game_state');
+  return states[states.length - 1].data;
 }
 
 test('finished player disconnect preserves seats and catch wind, then rejoining restores socket', () => {
@@ -31,7 +52,7 @@ test('finished player disconnect preserves seats and catch wind, then rejoining 
     for (const id of ['p1', 'p2', 'p3']) assert.equal(room.handlePass(id).success, true);
     assert.equal(room.state!.currentPlayerIndex, 2);
     assert.equal(room.state!.lastPlay, null);
-    assert.ok(room.turnTimer);
+    assert.equal(room.turnTimer, null);
     const replacement = { emit() {} };
     room.addPlayer('p0', 'P0', 2, replacement);
     assert.equal(room.removePlayer('p0', sockets[0]), false);
@@ -40,16 +61,20 @@ test('finished player disconnect preserves seats and catch wind, then rejoining 
   } finally { room.clearPlayers(); }
 });
 
-test('invalid play and invalid pass retain the turn timeout', () => {
+test('connected humans wait indefinitely on both a lead and a follow', () => {
   const { room } = setup();
   try {
     const player = room.players[room.state!.currentPlayerIndex];
-    const timer = room.turnTimer;
+    assert.equal(room.turnTimer, null);
+    assert.equal(room.state!.actionDeadline, null);
     assert.equal(room.playCards(player.id, []).success, false);
-    assert.equal(room.turnTimer, timer);
     const card = room.getHand(player.id)[0];
     assert.equal(room.playCards(player.id, [card, card]).success, false);
-    assert.equal(room.turnTimer, timer);
+    assert.equal(room.playCards(player.id, [card]).success, true);
+    assert.equal(room.turnTimer, null);
+    assert.equal(room.state!.actionDeadline, null);
+    const follower = room.players[room.state!.currentPlayerIndex];
+    assert.equal(room.handlePass(follower.id).success, true);
   } finally { room.clearPlayers(); }
 });
 
@@ -111,7 +136,94 @@ test('LLM is default and AI turns retain the 90-second watchdog', () => {
     room.state!.currentPlayerIndex = aiIndex;
     (room as unknown as { startTurn(): void }).startTurn();
     assert.ok(room.turnTimer);
-    const remaining = room.state!.actionDeadline! - Date.now();
-    assert.ok(remaining > 89_000 && remaining <= 90_000);
+    assert.equal(room.state!.actionDeadline, null);
   } finally { room.clearPlayers(); }
+});
+
+test('disconnecting on your turn hands the seat to AI trusteeship', async () => {
+  const { room, sockets } = setupTrusteeRoom('trustee-play-test');
+  try {
+    const current = room.state!.currentPlayerIndex;
+    const playerId = room.players[current].id;
+    const handBefore = room.getHand(playerId).length;
+    assert.equal(room.removePlayer(playerId, sockets[current]), true);
+    assert.equal(lastGameState(sockets[(current + 1) % 4]).players[current].isTrustee, true);
+    // The scheduled AI decision fires well before the 90-second watchdog.
+    await sleep(900);
+    const acted = room.state!.currentPlayerIndex !== current
+      || room.getHand(playerId).length !== handBefore;
+    assert.ok(acted, 'the trusteed AI should have acted for the disconnected player');
+  } finally { room.clearPlayers(); }
+});
+
+test('rejoining before the AI acts returns control to the human', async () => {
+  const { room, sockets } = setupTrusteeRoom('trustee-rejoin-test');
+  try {
+    const current = room.state!.currentPlayerIndex;
+    const playerId = room.players[current].id;
+    const handBefore = room.getHand(playerId).length;
+    assert.equal(room.removePlayer(playerId, sockets[current]), true);
+    // Reconnect immediately, before the 500ms trusteeship decision fires.
+    room.addPlayer(playerId, 'PX', 2, { emit() {} });
+    assert.equal(lastGameState(sockets[(current + 1) % 4]).players[current].isTrustee, false);
+    await sleep(900);
+    assert.equal(room.state!.currentPlayerIndex, current, 'the turn should still wait for the human');
+    assert.equal(room.getHand(playerId).length, handBefore);
+    assert.equal(room.turnTimer, null);
+    assert.equal(room.state!.actionDeadline, null);
+  } finally { room.clearPlayers(); }
+});
+
+test('a trusteed recipient auto-returns the tribute', async () => {
+  const { room, sockets } = setupTrusteeRoom('trustee-tribute-test');
+  try {
+    const recipient = room.players[0];
+    const contributor = room.players[1];
+    room.state!.phase = GamePhase.ReturnTribute;
+    room.state!.tributeExchanges = [{
+      fromPlayerId: contributor.id,
+      toPlayerId: recipient.id,
+      tributeCard: createDeck()[0],
+      returnCard: null,
+    }];
+    assert.equal(room.removePlayer(recipient.id, sockets[0]), true);
+    await sleep(600);
+    assert.ok(room.state!.tributeExchanges[0].returnCard, 'the trustee should have auto-returned the tribute');
+  } finally { room.clearPlayers(); }
+});
+
+test('an empty in-progress room survives the grace window', async () => {
+  const manager = new RoomManager({ emit() {} } as any);
+  const room = manager.createRoom('grace-test', 'p0', '', { provider: 'local', model: 'test' }, false);
+  const socket = { emit() {} };
+  room.addPlayer('p0', 'P0', 2, socket);
+  room.fillWithAI();
+  room.startGame();
+  try {
+    room.removePlayer('p0', socket);
+    manager.scheduleEmptyRoomCleanup(room, 60);
+    assert.equal(manager.getRoom(room.id), room, 'the room should stay alive during the grace window');
+    await sleep(150);
+    assert.equal(manager.getRoom(room.id), undefined, 'the empty room should be destroyed after the grace window');
+  } finally {
+    manager.destroyRoom(room);
+  }
+});
+
+test('a rejoin within the grace window cancels the scheduled cleanup', async () => {
+  const manager = new RoomManager({ emit() {} } as any);
+  const room = manager.createRoom('grace-cancel-test', 'p0', '', { provider: 'local', model: 'test' }, false);
+  const socket = { emit() {} };
+  room.addPlayer('p0', 'P0', 2, socket);
+  room.fillWithAI();
+  room.startGame();
+  try {
+    room.removePlayer('p0', socket);
+    manager.scheduleEmptyRoomCleanup(room, 60);
+    manager.cancelEmptyRoomCleanup(room);
+    await sleep(150);
+    assert.equal(manager.getRoom(room.id), room, 'the room should survive when the cleanup is cancelled');
+  } finally {
+    manager.destroyRoom(room);
+  }
 });

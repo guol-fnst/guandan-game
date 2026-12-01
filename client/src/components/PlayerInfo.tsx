@@ -72,6 +72,17 @@ export default function PlayerInfoComponent({ player, position, isCurrent, isMe,
             fontWeight: 600,
           }}>对手</span>
         )}
+        {player.isTrustee && (
+          <span style={{
+            fontSize: 10,
+            color: '#ffcf7d',
+            background: 'rgba(230,150,34,0.18)',
+            border: '1px solid rgba(230,150,34,0.45)',
+            padding: '1px 5px',
+            borderRadius: 4,
+            fontWeight: 600,
+          }}>托管中</span>
+        )}
       </div>
       <span style={{ fontSize: 13, fontWeight: 600, textAlign: 'center' }}>
         {player.name} {isMe ? '(我)' : ''}

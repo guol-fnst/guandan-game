@@ -10,7 +10,7 @@ import { fetchAvailableAiModels, normalizeAiSelection } from '../engine/llmAi';
 import type { AiProvider } from '../../../shared/types';
 
 const JWT_SECRET = process.env.JWT_SECRET || randomBytes(32).toString('hex');
-const roomManager = new RoomManager();
+let roomManager: RoomManager;
 
 interface AuthSocket extends Socket {
   userId?: string;
@@ -19,6 +19,7 @@ interface AuthSocket extends Socket {
 }
 
 export function setupSocketHandlers(io: Server) {
+  roomManager = new RoomManager(io);
   io.on('connection', (socket: AuthSocket) => {
     console.log(`Client connected: ${socket.id}`);
 
@@ -182,6 +183,7 @@ export function setupSocketHandlers(io: Server) {
         socket.emit('error', { message: '房间已满' });
         return;
       }
+      roomManager.cancelEmptyRoomCleanup(room);
 
       socket.join(room.id);
       socket.currentRoomId = room.id;
@@ -195,8 +197,13 @@ export function setupSocketHandlers(io: Server) {
         });
       }
 
-      // Keep the room in the seating phase until the host explicitly starts.
-      room.syncWaitingState();
+      if (!room.state || room.state.phase === 'waiting') {
+        // Keep the room in the seating phase until the host explicitly starts.
+        room.syncWaitingState();
+      } else {
+        // A mid-game rejoin must resume the live game, not reset it to seating.
+        room.broadcastState();
+      }
     });
 
     socket.on('join_spectator', (data: { roomId: string; password?: string }) => {
@@ -260,7 +267,7 @@ export function setupSocketHandlers(io: Server) {
     });
 
     socket.on('leave_room', () => {
-      handleLeaveRoom(socket, io);
+      handleLeaveRoom(socket, io, true);
     });
 
     socket.on('room_list', () => {
@@ -329,13 +336,13 @@ export function setupSocketHandlers(io: Server) {
 
 
     socket.on('disconnect', () => {
-      handleLeaveRoom(socket, io);
+      handleLeaveRoom(socket, io, false);
       console.log(`Client disconnected: ${socket.id}`);
     });
   });
 }
 
-function handleLeaveRoom(socket: AuthSocket, io: Server) {
+function handleLeaveRoom(socket: AuthSocket, io: Server, deliberate = true) {
   if (!socket.userId || !socket.currentRoomId) return;
 
   const room = roomManager.getRoom(socket.currentRoomId);
@@ -359,13 +366,13 @@ function handleLeaveRoom(socket: AuthSocket, io: Server) {
     });
 
     if (room.getConnectedHumanCount() === 0) {
-      for (const spectatorSocket of room.removeAllSpectators()) {
-        spectatorSocket.leave(socket.currentRoomId);
-        spectatorSocket.currentRoomId = undefined;
-        spectatorSocket.emit('spectator_removed');
+      if (deliberate || !room.state || room.state.phase === 'waiting') {
+        roomManager.destroyRoom(room);
+      } else {
+        // A dropped connection keeps the room alive briefly so the player can
+        // reconnect to their AI-trusteed seat instead of losing the match.
+        roomManager.scheduleEmptyRoomCleanup(room);
       }
-      room.clearPlayers();
-      roomManager.removeRoom(socket.currentRoomId);
     }
     io.emit('room_list', roomManager.getRoomList());
   }

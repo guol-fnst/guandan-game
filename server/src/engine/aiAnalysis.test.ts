@@ -1,3 +1,4 @@
+import { provenHeadsUpPlay } from './headsUp';
 import { strategyBrief, STRATEGY_GUIDE } from './aiStrategy';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -1554,6 +1555,23 @@ test('ready exit keeps the reply when matched forecasts show it prevents an enem
   assert.equal(enforceTeamStrategy(reply, [reply], hand, last, false, 2, context, analysis), null);
 });
 
+test('repeated early low singles do not justify spending a joker over an intact six', () => {
+  const hand = rankedHand([3,4,5,5,5,6,8,8,8,11,12,13,13,13,16]);
+  const singles = generateLegalPlays(hand, 2).filter(p => p.type === PatternType.Single);
+  const last = singles.find(p => p.rank === 4)!;
+  const options = singles.filter(p => p.rank > 4);
+  const joker = options.find(p => p.rank === 16)!;
+  const ctx = contextFor([hand, [], [], []]);
+  ctx.players.forEach(p => { p.cardCount = p.seatIndex === 0 ? hand.length : 25; });
+  ctx.lastPlayPlayerIndex = 3;
+  ctx.actionHistory = [3,4].map(rank => ({ seatIndex: 3, action: 'play',
+    pattern: singles.find(p => p.rank === rank)! }));
+  const estimate = { turns: 5, exact: false };
+  const analysis: DecisionAnalysis = { handTurns: estimate, simulation: { status: 'not_endgame', samples: 0, elapsedMs: 0 },
+    candidates: Object.fromEntries(options.map(p => [analysisKey(p), { remainingTurns: estimate }])) };
+  assert.equal(enforceTeamStrategy(joker, options, hand, last, false, 2, ctx, analysis)?.rank, 6);
+});
+
 test('a concrete opening partition can be reordered without breaking four sevens', () => {
   const ids = new Set([52,29,51,37,91,10,36,49,103,35,34,33,46,19,73,32,5,59,44,98,30,28,1,55,14,26,39]);
   const deck = createDeck(), hand = deck.filter(c => ids.has(c.id));
@@ -1707,4 +1725,131 @@ test('paired nonterminal leaves compare actual exits, control and the next free 
   assert.equal(twoTrickGain(intact, broken), 0);
   assert.equal(twoTrickGain(broken, { ...intact, enemyExit: 0.125 }), 0);
   assert.equal(twoTrickGain(broken, { ...intact, position: { ...intact.position!, controlBalance: -1 } }), 0);
+});
+
+test('public heads-up replay keeps the bomb when opening with a pair can force third place', async () => {
+  // Replay 6c0de67c, round 1, action 72, rotated so the acting seat is zero.
+  const deck = createDeck();
+  const hands = [[80,6,5,18,85,98,56,69],[52,0],[],[]].map(cards => cards.map(id => deck[id]));
+  const ctx = contextFor(hands);
+  ctx.players[2].finishRank = 2;
+  ctx.players[3].finishRank = 1;
+  const result = await findSmartPlay(hands[0], null, true, Rank.Two, ctx, undefined, undefined, undefined, {useModel:false});
+  assert.equal(result?.type, PatternType.Pair);
+  assert.equal(result.rank, Rank.Four);
+});
+
+test('two active seats require complete public card accounting for the heads-up proof', () => {
+  const deck = createDeck();
+  const hands = [[deck[0],deck[1]],[deck[3]],[],[]];
+  const ctx = contextFor(hands);
+  ctx.players[2].finishRank = 1;
+  ctx.players[3].finishRank = 2;
+  ctx.actionHistory = ctx.actionHistory!.slice(1);
+  assert.equal(provenHeadsUpPlay(hands[0],null,2,ctx,generateLegalPlays(hands[0],2),generateLegalPlays),undefined);
+});
+
+test('after partner finishes, contest a repeated lead with an ordinary reply before spending a bomb', () => {
+  // bb7d1625 round 3, action 29, rotated to seat zero.
+  const deck = createDeck();
+  const hand = [66,79,38,91,50,64,23,77,103,102,47,61,87,60,6,32,45,18,31,95,40,0,13].map(id => deck[id]);
+  const all = generateLegalPlays(hand, Rank.Five);
+  const bomb = all.find(p => p.type === PatternType.Bomb4 && p.rank === Rank.Queen)!;
+  const ten = all.find(p => p.type === PatternType.Single && p.rank === Rank.Ten)!;
+  const last = { type: PatternType.Single, rank: Rank.Nine, cards: [deck[46]], length: 1 };
+  const ctx = contextFor([hand, [], [], []]);
+  ctx.players[1].cardCount = 27;
+  ctx.players[2].finishRank = 1;
+  ctx.players[3].cardCount = 11;
+  ctx.lastPlayPlayerIndex = 3;
+  ctx.actionHistory = [{seatIndex:3, action:'play'}, {seatIndex:3, action:'play', pattern:last}];
+  const analysis: DecisionAnalysis = {
+    handTurns: {turns:7, exact:true},
+    candidates: {
+      [analysisKey(bomb)]: {remainingTurns:{turns:7, exact:true}},
+      [analysisKey(ten)]: {remainingTurns:{turns:8, exact:true}},
+    },
+    simulation: {status:'not_endgame',samples:0,elapsedMs:0},
+  };
+  const decide = () => finalizeAiDecision(bomb, [bomb,ten], hand, last, false, Rank.Five, ctx, analysis);
+  assert.equal(decide(), ten);
+  // Comparable full-round evidence in favor of the bomb outranks conservation.
+  const worse = {samples:32, meanReward:-1, winRate:0, doubleWinRate:0};
+  analysis.passSimulation = worse;
+  analysis.candidates[analysisKey(ten)].simulation = worse;
+  analysis.candidates[analysisKey(bomb)].simulation = {samples:32, meanReward:1, winRate:1, doubleWinRate:1};
+  assert.equal(decide(), bomb);
+});
+
+test('a top triple body with a one-play exit survives endgame arbitration', async () => {
+  const deck = createDeck();
+  const take = (rank: Rank, count: number) => deck.filter(c => c.rank === rank && c.suit !== Suit.Heart).slice(0, count);
+  for (const wings of [[], take(Rank.King, 2)]) {
+    const hand = [...take(Rank.Nine, 3), ...wings, ...take(Rank.Eight, 1)];
+    const ctx = contextFor([hand, take(Rank.Five, 4), take(Rank.Six, 4), take(Rank.Seven, 4)]);
+    const plays = generateLegalPlays(hand, Rank.Nine);
+    const analysis = await analyzeDecision(hand, plays, plays, null, Rank.Nine, ctx, findBestPlay, { maxSamples: 0 });
+    const expected = wings.length ? PatternType.TriplePair : PatternType.Triple;
+    const exit = plays.find(p => p.type === expected && p.rank === Rank.Nine)!;
+    const route = analysis.candidates[analysisKey(exit)].endgameRoute!;
+    assert.equal(route.controlProven, false, 'an opposing bomb remains possible');
+    const split = plays.find(p => p.type === PatternType.Pair && p.rank === Rank.Nine)!;
+    for (const suggestion of [split, exit]) {
+      assert.equal(finalizeAiDecision(suggestion, plays, hand, null, true, Rank.Nine, ctx, analysis)?.type, expected);
+    }
+  }
+});
+
+test('reported single only raises the lead when the extra strength blocks a possible card', () => {
+  const deck = createDeck();
+  const card = (rank: Rank) => deck.find(c => c.rank === rank)!;
+  const hand = [card(2), card(3), card(7)], plays = generateLegalPlays(hand, 6);
+  const three = plays.find(p => p.rank === Rank.Three)!;
+  for (const next of [Rank.Eight, Rank.Five]) {
+    const ctx = contextFor([hand, [card(next)], [], [card(9), card(10)]]);
+    ctx.players[2].finishRank = 1;
+    assert.equal(enforceTeamStrategy(three, plays, hand, null, true, 6, ctx)?.rank,
+      next === Rank.Eight ? Rank.Three : Rank.Seven);
+  }
+});
+
+test('free lead against two remaining cards compares shapes and respects a safe pair', async () => {
+  const deck = createDeck();
+  const take = (rank: Rank, count: number) => deck.filter(c => c.rank === rank).slice(0, count);
+  const hand = [...take(9, 2), ...take(6, 2)];
+  const plays = generateLegalPlays(hand, 5);
+  const lowPair = plays.find(p => p.type === PatternType.Pair && p.rank === Rank.Six)!;
+  for (const opponent of [take(12, 2), take(4, 2)]) {
+    const ctx = contextFor([hand, opponent, take(13, 4), take(14, 4)]);
+    ctx.publicTransfers = opponent.map(card => ({ card, fromSeat: 2, toSeat: 1 }));
+    const analysis = await analyzeDecision(hand, plays, plays, null, 5, ctx, findBestPlay, {maxSamples: 0});
+    const play = enforceTeamStrategy(lowPair, plays, hand, null, true, 5, ctx, analysis);
+    assert.equal(play?.type, opponent[0].rank === 12 ? PatternType.Single : PatternType.Pair);
+  }
+});
+
+test('free lead clears a safe group against two short opponents and keeps single control', () => {
+  const deck = createDeck();
+  const take = (rank: Rank, count: number) => deck.filter(c => c.rank === rank).slice(0, count);
+  const hand = [
+    ...take(Rank.Two, 3), ...take(Rank.Three, 3), ...take(Rank.Five, 1),
+    ...take(Rank.SmallJoker, 1), ...take(Rank.Ace, 1),
+  ];
+  const right = [...take(Rank.BigJoker, 1), ...take(Rank.Queen, 1)];
+  const left = take(Rank.King, 1);
+  const plays = generateLegalPlays(hand, Rank.Ace);
+  const low = plays.find(p => p.type === PatternType.Single && p.rank === Rank.Five)!;
+  const levelCard = plays.find(p => p.type === PatternType.Single && p.rank === Rank.Ace)!;
+  const partner = take(Rank.Four, 1);
+  const short = contextFor([hand, right, partner, left]);
+  const safeLead = enforceTeamStrategy(low, plays, hand, null, true, Rank.Ace, short);
+  assert.equal(safeLead?.type, PatternType.Plane);
+  assert.equal(safeLead?.length, 6);
+  assert(safeLead?.cards.every(card => card.rank < Rank.Four));
+
+  const longer = contextFor([hand, [...right, ...take(Rank.Six, 1)], partner, left]);
+  assert.equal(enforceTeamStrategy(low, plays, hand, null, true, Rank.Ace, longer), low);
+
+  const noHigherSingle = contextFor([hand, take(Rank.Queen, 2), partner, left]);
+  assert.equal(enforceTeamStrategy(levelCard, plays, hand, null, true, Rank.Ace, noHigherSingle), levelCard);
 });
