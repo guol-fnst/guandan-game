@@ -73,6 +73,8 @@ export interface PlayerInfo {
   seatIndex: number;
   cardCount: number;
   reportedCardCount?: number;
+  isAI?: boolean;
+  avatarId?: string;
   isReady: boolean;
   isOnline: boolean;
   /** True while a human player's disconnected seat is temporarily played by the room AI. */

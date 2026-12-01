@@ -14,6 +14,8 @@ export const DEFAULT_AI_SELECTION: AiModelSelection = {
   provider: 'fueternal',
   model: HW_AI_MODEL,
 };
+// Model requests must stay well under the 90s turn watchdog so a timed-out request
+// can still fall back to rule-based AI.
 const MODEL_REQUEST_TIMEOUT = 20000;
 // Keep room for complete JSON; this is a ceiling, not a target length.
 // Thinking is explicitly disabled below to reduce per-turn latency.
@@ -120,6 +122,12 @@ function trimTrailingSlash(value: string): string {
 
 function getProviderConfig(provider: AiProvider): ProviderConfig {
   if (provider === 'local' || provider === 'fueternal') {
+    if (provider === 'fueternal' && !process.env.FUETERNAL_API_KEY && process.env.HWCLOUD_API_KEY) {
+      return {
+        baseUrl: trimTrailingSlash(process.env.HWCLOUD_BASE_URL || LOCAL_BASE_URL),
+        apiKey: process.env.HWCLOUD_API_KEY,
+      };
+    }
     return {
       baseUrl: trimTrailingSlash(process.env.LOCAL_LLM_BASE_URL || LOCAL_BASE_URL),
       apiKey: process.env.LOCAL_LLM_API_KEY || process.env.FUETERNAL_API_KEY || '',

@@ -58,6 +58,7 @@ export default function GameRoom() {
   const [tributeNotice, setTributeNotice] = useState('');
   const [declarations, setDeclarations] = useState<CardPattern[]>([]);
   const [spectatorDialogOpen, setSpectatorDialogOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [replayOpen, setReplayOpen] = useState(false);
   const [actionSecondsLeft, setActionSecondsLeft] = useState<number | null>(null);
   const [inviteNotice, setInviteNotice] = useState('');
@@ -68,6 +69,38 @@ export default function GameRoom() {
   const [relationPromptOpen, setRelationPromptOpen] = useState(requiresRelationChoice);
   const [relationError, setRelationError] = useState('');
   const [startingNextRound, setStartingNextRound] = useState(false);
+
+  const [arrangeEnabled, setArrangeEnabled] = useState(false);
+  const [arrangement, setArrangement] = useState<{ key: string; groups: CardPattern[] } | null>(null);
+  const handKey = `${roomId}:${gameState?.roundNumber}:${gameState?.currentLevel}:${myCards.map(card => card.id).sort((a, b) => a - b).join(',')}`;
+
+  useEffect(() => {
+    setArrangeEnabled(false);
+    setArrangement(null);
+  }, [roomId, gameState?.roundNumber]);
+
+  useEffect(() => {
+    if (!arrangeEnabled || gameState?.phase !== GamePhase.Playing || !myCards.length) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      setArrangeEnabled(false);
+      setErrorMsg('理牌超时，请重试');
+    }, 5000);
+    getSocket()?.emit('arrange_hand', (groups: CardPattern[] | null) => {
+      if (!active) return;
+      window.clearTimeout(timer);
+      const ids = groups?.flatMap(group => group.cards.map(card => card.id)) || [];
+      // A hand can change while the request is in flight. Never show stale cards.
+      if (!groups || ids.length !== myCards.length || new Set(ids).size !== ids.length
+        || ids.some(id => !myCards.some(card => card.id === id))) {
+        setArrangeEnabled(false);
+        return;
+      }
+      setArrangement({ key: handKey, groups });
+    });
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [arrangeEnabled, handKey, gameState?.phase]);
 
   const buildShareUrl = () => {
     const url = new URL(`game/${encodeURIComponent(roomId || '')}`, new URL(import.meta.env.BASE_URL, window.location.origin));
@@ -199,9 +232,6 @@ export default function GameRoom() {
         preferredRelation: preferredRelation || undefined,
       });
     };
-    socket.on('connect', joinCurrentRoom);
-    if (socket.connected) joinCurrentRoom();
-
     const onGameState = (state: GameState) => {
       setPasswordPromptOpen(false);
       setRelationPromptOpen(false);
@@ -330,6 +360,10 @@ export default function GameRoom() {
       navigate('/lobby');
     };
     socket.on('spectator_removed', onSpectatorRemoved);
+
+    // Subscribe before requesting the snapshot, including on spectator entry.
+    socket.on('connect', joinCurrentRoom);
+    if (socket.connected) joinCurrentRoom();
 
     return () => {
       socket.off('connect', joinCurrentRoom);
@@ -488,13 +522,22 @@ export default function GameRoom() {
             <strong>{isSpectator ? teamBLevel : opponentLevel}<em>级</em></strong>
           </div>
           <div className="duel-score-meta">第 {gameState?.roundNumber || 0} 局 · {isSpectator ? `队伍 ${leadingTeam === 0 ? 'A' : 'B'} 在台` : `${ownIsLeading ? '我方' : '对方'}在台`}</div>
-          {gameState?.phase === GamePhase.ReturnTribute && actionSecondsLeft !== null && (
+          {actionSecondsLeft !== null && !isMyTurn && (
             <div className="duel-turn-countdown" aria-label={`本回合剩余 ${actionSecondsLeft} 秒`}>
               倒计时 <strong>{actionSecondsLeft}</strong> 秒
             </div>
           )}
         </div>
+        <div className="table-watermark" aria-hidden="true"><strong>掼蛋</strong><span>默契配合 · 好牌同享</span></div>
         <div className="game-top-actions">
+          <div className="mobile-room-menu">
+            <button className="mobile-menu-toggle" aria-expanded={mobileMenuOpen} aria-controls="mobile-room-options" onClick={() => setMobileMenuOpen(value => !value)}>☰ <span>更多</span></button>
+            {mobileMenuOpen && <div id="mobile-room-options" className="mobile-menu-options">
+              <button onClick={() => { setSpectatorDialogOpen(true); setMobileMenuOpen(false); }}>观战 {gameState?.spectators.length || 0}</button>
+              <button onClick={handleLeaveRoom}>退出房间</button>
+              <button onClick={handleLogout}>退出登录</button>
+            </div>}
+          </div>
           {!isSpectator && gameState?.phase !== 'round_end' && (
             <div className={`game-turn-status${isMyTurn ? ' is-my-turn' : ''}${gameState?.phase === 'return_tribute' ? ' is-tribute' : ''}${errorMsg ? ' has-error' : ''}`}>
               <span className="game-turn-message">{turnMessage}</span>
@@ -525,14 +568,14 @@ export default function GameRoom() {
               onClick={handleLeaveRoom}
             >
               <span className="desktop-action-label">退出房间</span>
-              <span className="mobile-action-label">Exit</span>
+              <span className="mobile-action-label">退出房间</span>
             </button>
             <button
               className="btn-secondary"
               onClick={handleLogout}
             >
               <span className="desktop-action-label">退出登录</span>
-              <span className="mobile-action-label">Logout</span>
+              <span className="mobile-action-label">退出登录</span>
             </button>
           </div>
         </div>
@@ -544,6 +587,7 @@ export default function GameRoom() {
             <PlayerInfoComponent
               player={getPlayerForPosition(2)!}
               position="top"
+              secondsLeft={actionSecondsLeft}
               isCurrent={gameState?.currentPlayerIndex === (displaySeatIndex + 2) % 4}
               isMe={!isSpectator && getPlayerForPosition(2)!.id === userId}
               isPartner={!isSpectator && getPlayerForPosition(2)!.id !== userId}
@@ -557,6 +601,7 @@ export default function GameRoom() {
             <PlayerInfoComponent
               player={getPlayerForPosition(3)!}
               position="left"
+              secondsLeft={actionSecondsLeft}
               isCurrent={gameState?.currentPlayerIndex === (displaySeatIndex + 3) % 4}
               isMe={getPlayerForPosition(3)!.id === userId}
               isPartner={false}
@@ -570,6 +615,7 @@ export default function GameRoom() {
             <PlayerInfoComponent
               player={getPlayerForPosition(1)!}
               position="right"
+              secondsLeft={actionSecondsLeft}
               isCurrent={gameState?.currentPlayerIndex === (displaySeatIndex + 1) % 4}
               isMe={getPlayerForPosition(1)!.id === userId}
               isPartner={false}
@@ -608,6 +654,7 @@ export default function GameRoom() {
             <PlayerInfoComponent
               player={getPlayerForPosition(0)!}
               position="bottom"
+              secondsLeft={isMyTurn ? null : actionSecondsLeft}
               isCurrent={gameState?.currentPlayerIndex === displaySeatIndex}
               isMe={!isSpectator}
               isPartner={false}
@@ -691,6 +738,12 @@ export default function GameRoom() {
           )}
         </div>
 
+        {!isSpectator && gameState?.phase === GamePhase.Playing && myCards.length > 0 && <button
+          className="hand-arrange-toggle btn-secondary"
+          aria-pressed={arrangeEnabled}
+          onClick={() => { setArrangeEnabled(value => !value); clearSelection(); }}
+        >{arrangeEnabled ? '恢复' : '一键理牌'}</button>}
+
         {/* Bottom - my hand cards */}
         {!isSpectator && <div className="game-bottom-area">
           <div className="game-action-bar">
@@ -714,13 +767,21 @@ export default function GameRoom() {
                       opacity: isMyTurn && selectedCardIds.size ? 1 : 0.4,
                       padding: '8px 24px',
                       fontSize: 14,
-                      fontWeight: 700,
                     }}
                   >
-                    出牌<span className="play-card-count"> ({selectedCardIds.size}张)</span>
+                    不出
                   </button>
+                  {isMyTurn && actionSecondsLeft !== null && (
+                    <div
+                      className={`action-countdown${actionSecondsLeft <= 10 ? ' is-urgent' : ''}`}
+                      role="timer"
+                      aria-label={`本回合剩余 ${actionSecondsLeft} 秒`}
+                    >
+                      {actionSecondsLeft}
+                    </div>
+                  )}
                   <button
-                    className="btn-secondary"
+                    className="btn-secondary hint-action"
                     onClick={() => { getSocket()?.emit('hint', { currentCardIds: [...selectedCardIds] }); }}
                     disabled={!isMyTurn}
                     style={{
@@ -735,16 +796,17 @@ export default function GameRoom() {
                     提示
                   </button>
                   <button
-                    className="btn-secondary"
-                    onClick={handlePass}
-                    disabled={!isMyTurn || !gameState?.lastPlay}
+                    className="btn-primary play-action"
+                    onClick={handlePlay}
+                    disabled={!isMyTurn || selectedCardIds.size === 0}
                     style={{
-                      opacity: isMyTurn ? 1 : 0.3,
-                      padding: '8px 20px',
+                      opacity: isMyTurn ? 1 : 0.4,
+                      padding: '8px 24px',
                       fontSize: 14,
+                      fontWeight: 700,
                     }}
                   >
-                    不出
+                    出牌<span className="play-card-count"> ({selectedCardIds.size}张)</span>
                   </button>
                 </>
               )}
@@ -756,6 +818,7 @@ export default function GameRoom() {
             onToggle={toggleCardSelection}
             onToggleStack={toggleCardStackSelection}
             currentLevel={currentLevel}
+            arrangedGroups={arrangeEnabled && arrangement?.key === handKey ? arrangement.groups : undefined}
           /></div>
         </div>}
 

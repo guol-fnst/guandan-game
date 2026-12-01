@@ -13,6 +13,7 @@ import type { AiDecisionContext, AiRecentAction, AiStrategyPlan, AiStrategyMemor
 import { DEFAULT_AI_SELECTION } from '../engine/llmAi';
 import { recordAiDecision } from '../engine/aiTelemetry';
 import { saveRoundReplay } from '../db/replays';
+import { arrangeHand } from '../engine/arrangeHand';
 
 const MAX_PLAYERS = 4;
 const PLAYER_ACTION_TIMEOUT = 90000;
@@ -311,6 +312,23 @@ export class GameRoom {
     }
   }
 
+  getArrangedHand(playerId: string): CardPattern[] | null {
+    if (!this.state || this.state.phase !== GamePhase.Playing || !this.hasPlayer(playerId)) return null;
+    return arrangeHand(this.hands.get(playerId) || [], this.state.currentLevel);
+  }
+
+  requestHint(playerId: string, currentCardIds: number[] = []): { cards: Card[]; passed: boolean } | null {
+    if (!this.state || this.state.phase !== GamePhase.Playing) return null;
+    const playerIdx = this.players.findIndex(player => player.id === playerId);
+    if (playerIdx < 0 || playerIdx !== this.state.currentPlayerIndex) return null;
+    const cards = this.getHintCards(playerId, currentCardIds);
+    // Only a legal follower with no response may auto-pass. Leading must play.
+    const passed = cards.length === 0
+      && !canFreePlay(this.state.lastPlay, this.state.passCount)
+      && this.handlePass(playerId).success;
+    return { cards, passed };
+  }
+
   getHintCards(playerId: string, currentCardIds: number[] = []): Card[] {
     if (!this.state || this.state.phase !== GamePhase.Playing) return [];
     const playerIdx = this.players.findIndex(p => p.id === playerId);
@@ -381,6 +399,7 @@ export class GameRoom {
         level: p.level,
         seatIndex: i,
         cardCount: this.hands.get(p.id)?.length || 0,
+        isAI: p.isAI,
         isReady: p.isAI,
         isOnline: true,
       })),
@@ -426,6 +445,7 @@ export class GameRoom {
         level: p.level,
         seatIndex: this.seatAssignments.indexOf(p.id),
         cardCount: this.hands.get(p.id)?.length || 0,
+        isAI: p.isAI,
         isReady: p.isAI,
         isOnline: true,
       })),
@@ -744,7 +764,9 @@ export class GameRoom {
     });
     this.emitHandToPlayer(playerId);
 
-    if (hand.length <= 10 && !this.reportedCounts.has(playerId)) {
+    const previousReport = this.reportedCounts.get(playerId);
+    if (hand.length > 0 && hand.length <= 10
+      && (previousReport === undefined || (hand.length <= 6 && previousReport > 6))) {
       this.reportedCounts.set(playerId, hand.length);
       this.broadcastEvent('card_count_report', { playerId, count: hand.length });
     }
@@ -1094,21 +1116,30 @@ export class GameRoom {
       if (this.executePreparedPlay()) return;
       // Only reached if the shared evaluator itself failed before providing
       // a usable move. Preserve turn liveness with a legal emergency action.
-      const player = this.players[this.state.currentPlayerIndex];
-      const hand = this.hands.get(player.id);
-      if (this.state.lastPlay) this.handlePass(player.id);
-      else if (hand?.length) this.playCards(player.id, [hand[0]]);
+      this.executeEmergencyPlay();
     } finally {
       recordAiDecision(this.aiUseLLM, performance.now() - decisionStarted, decisionFailed);
     }
   }
 
   private handleTimeout() {
-    if (!this.state) return;
+    if (!this.state || this.state.phase !== GamePhase.Playing) return;
     const player = this.players[this.state.currentPlayerIndex];
     if (!player.isAI && !this.isTrusteed(player)) return;
     ++this.turnGeneration;
-    if (!this.executePreparedPlay()) void this.aiPlay(false);
+    if (!this.executePreparedPlay()) this.executeEmergencyPlay();
+  }
+
+  private executeEmergencyPlay() {
+    if (!this.state) return;
+    const player = this.players[this.state.currentPlayerIndex];
+    if (this.state.lastPlay) {
+      this.handlePass(player.id);
+      return;
+    }
+    const hand = this.hands.get(player.id) || [];
+    const smallest = sortCards(hand, this.currentLevel).at(-1);
+    if (smallest) this.playCards(player.id, [smallest]);
   }
 
   private executePreparedPlay(): boolean {
