@@ -86,6 +86,22 @@
   .table-watermark strong { font-size: 38px; letter-spacing: .16em; }
   .table-watermark span { font-size: 10px; letter-spacing: .2em; }
   .game-room .player-seat--top { top: 6px; left: 50%; }
+  .game-room .player-seat--top .card-report-badge {
+    position: absolute;
+    top: 4px;
+    left: calc(100% + 6px);
+    z-index: 2;
+    padding: 3px 5px;
+    font-size: 11px;
+  }
+  .game-room .player-seat--top .card-count-badge { bottom: auto; top: 35px; right: -3px; }
+  .game-room .player-seat--top .card-count-report {
+    top: 30px;
+    bottom: auto;
+    left: calc(100% + 6px);
+    right: auto;
+    min-width: 48px;
+  }
   .game-room .player-seat--left, .game-room .player-seat--right { top: 27%; }
   .game-room .player-seat--left { left: calc(var(--table-safe-left) + 4px); }
   .game-room .player-seat--right { right: calc(var(--table-safe-right) + 4px); }

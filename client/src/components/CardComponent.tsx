@@ -122,7 +122,7 @@ export default function CardComponent({ card, selected, onClick, onContextMenu, 
         style={isJoker ? { color } : undefined}
       >
         {isJoker ? (
-          <img className="joker-illustration" src="/images/joker-mascot.svg" alt="" draggable={false} />
+          <img className="joker-illustration" src={`${import.meta.env.BASE_URL}images/joker-mascot.svg`} alt="" draggable={false} />
         ) : (
           <span style={{ fontSize: center }}>{suitSymbol}</span>
         )}
