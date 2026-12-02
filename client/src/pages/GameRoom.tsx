@@ -348,6 +348,12 @@ export default function GameRoom() {
     socket.on('player_joined', onPlayerJoined);
 
     const onHintResult = (data: { cards: Card[] }) => {
+      if (data.cards.length === 0) {
+        const message = '没有可以压过的牌，可点「不出」';
+        setErrorMsg(message);
+        setTimeout(() => setErrorMsg(current => current === message ? '' : current), 3000);
+        return;
+      }
       clearSelection();
       for (const c of data.cards) {
         toggleCardSelection(c.id);
@@ -448,6 +454,7 @@ export default function GameRoom() {
   const isSpectator = spectatorMode || gameState?.spectators.some(spectator => spectator.id === userId) || false;
   const displaySeatIndex = mySeatIndex >= 0 ? mySeatIndex : 0;
   const isMyTurn = !isSpectator && gameState?.currentPlayerIndex === mySeatIndex && gameState?.phase === 'playing';
+  const canPass = isMyTurn && !!gameState?.lastPlay;
   const currentLevel = gameState?.currentLevel || 2;
   const isRoomOwner = gameState?.ownerId === userId;
   const viewingTeam = displaySeatIndex % 2;
@@ -760,12 +767,12 @@ export default function GameRoom() {
               ) : (
                 <>
                   <button
-                    className="btn-primary"
-                    onClick={handlePlay}
-                    disabled={!isMyTurn || !selectedCardIds.size}
+                    className="btn-secondary pass-action"
+                    onClick={handlePass}
+                    disabled={!canPass}
                     style={{
-                      opacity: isMyTurn && selectedCardIds.size ? 1 : 0.4,
-                      padding: '8px 24px',
+                      opacity: canPass ? 1 : 0.3,
+                      padding: '8px 20px',
                       fontSize: 14,
                     }}
                   >

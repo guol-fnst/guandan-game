@@ -7,7 +7,7 @@ import { identifyPattern } from './patterns';
 import { canBeat } from './compare';
 import { Card, GamePhase } from '../../../shared/types';
 
-test('hint without a legal response auto-passes once and starts the next turn', () => {
+test('empty hints leave the turn and timer in place until the player explicitly passes', () => {
   const room = new GameRoom('hint-pass', 'p0');
   for (let i = 0; i < 4; i++) room.addPlayer(`p${i}`, `P${i}`, 2, null);
   const deck = createDeck();
@@ -18,7 +18,12 @@ test('hint without a legal response auto-passes once and starts the next turn', 
     room.state!.lastPlayPlayerIndex = 3;
     room.hands.set('p0', [deck.find(c => c.rank === 3)!]);
     const previousTimer = room.turnTimer;
-    assert.deepEqual(room.requestHint('p0'), { cards: [], passed: true });
+    assert.deepEqual(room.requestHint('p0'), { cards: [] });
+    assert.deepEqual(room.requestHint('p0'), { cards: [] });
+    assert.equal(room.state!.currentPlayerIndex, 0);
+    assert.equal(room.state!.passCount, 0);
+    assert.equal(room.turnTimer, previousTimer);
+    assert.equal(room.handlePass('p0').success, true);
     assert.equal(room.state!.currentPlayerIndex, 1);
     assert.equal(room.state!.passCount, 1);
     assert.ok(room.turnTimer && room.turnTimer !== previousTimer);
@@ -28,7 +33,7 @@ test('hint without a legal response auto-passes once and starts the next turn', 
   } finally { room.clearPlayers(); }
 });
 
-test('hint preserves legal responses and never auto-passes a lead or invalid request', () => {
+test('hint preserves legal responses and rejects invalid requests', () => {
   const room = new GameRoom('hint-guards', 'p0');
   for (let i = 0; i < 4; i++) room.addPlayer(`p${i}`, `P${i}`, 2, null);
   const deck = createDeck();
@@ -38,10 +43,10 @@ test('hint preserves legal responses and never auto-passes a lead or invalid req
     room.state!.currentPlayerIndex = 0;
     const hand = [deck.find(c => c.rank === 4)!];
     room.hands.set('p0', hand);
-    assert.deepEqual(room.requestHint('p0'), { cards: hand, passed: false });
+    assert.deepEqual(room.requestHint('p0'), { cards: hand });
     room.state!.lastPlay = identifyPattern([deck.find(c => c.rank === 3)!], 2)!;
     room.state!.lastPlayPlayerIndex = 3;
-    assert.deepEqual(room.requestHint('p0'), { cards: hand, passed: false });
+    assert.deepEqual(room.requestHint('p0'), { cards: hand });
     assert.equal(room.requestHint('p1'), null);
     assert.equal(room.requestHint('spectator'), null);
     assert.equal(room.state!.currentPlayerIndex, 0);

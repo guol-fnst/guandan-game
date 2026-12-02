@@ -317,16 +317,11 @@ export class GameRoom {
     return arrangeHand(this.hands.get(playerId) || [], this.state.currentLevel);
   }
 
-  requestHint(playerId: string, currentCardIds: number[] = []): { cards: Card[]; passed: boolean } | null {
+  requestHint(playerId: string, currentCardIds: number[] = []): { cards: Card[] } | null {
     if (!this.state || this.state.phase !== GamePhase.Playing) return null;
     const playerIdx = this.players.findIndex(player => player.id === playerId);
     if (playerIdx < 0 || playerIdx !== this.state.currentPlayerIndex) return null;
-    const cards = this.getHintCards(playerId, currentCardIds);
-    // Only a legal follower with no response may auto-pass. Leading must play.
-    const passed = cards.length === 0
-      && !canFreePlay(this.state.lastPlay, this.state.passCount)
-      && this.handlePass(playerId).success;
-    return { cards, passed };
+    return { cards: this.getHintCards(playerId, currentCardIds) };
   }
 
   getHintCards(playerId: string, currentCardIds: number[] = []): Card[] {
