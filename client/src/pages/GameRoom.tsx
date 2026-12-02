@@ -507,7 +507,7 @@ export default function GameRoom() {
 
   return (
     <div className={`game-viewport${landscapeMode ? ' prefer-landscape' : ''}`}>
-    <div className={`game-room${waiting ? ' is-waiting' : ''}${isSpectator ? ' is-spectator' : ''}`} style={styles.container}>
+    <div className={`game-room${waiting ? ' is-waiting' : ''}${isSpectator ? ' is-spectator' : ''}${isMyTurn || isMyReturnTribute ? ' can-act' : ''}`} style={styles.container}>
       {reportNotice && <div className="card-report-notice" role="status" aria-live="polite">{reportNotice}</div>}
       {inviteNotice && <div style={styles.inviteNotice} role="status" aria-live="polite">{inviteNotice}</div>}
       <div className="game-table" style={styles.table}>
