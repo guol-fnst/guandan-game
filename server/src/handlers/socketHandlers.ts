@@ -219,6 +219,19 @@ export function setupSocketHandlers(io: Server) {
         socket.emit('error', { message: '房间不存在' });
         return;
       }
+      // A player returning from the lobby must resume their existing seat.
+      // Their authenticated identity already owns that seat, including in a
+      // password-protected room or after the previous socket disconnected.
+      if (room.hasPlayer(socket.userId)) {
+        const user = findUserById(socket.userId);
+        const seatIndex = room.addPlayer(socket.userId, socket.username || 'Player', user?.level || 2, socket);
+        roomManager.cancelEmptyRoomCleanup(room);
+        socket.join(room.id);
+        socket.currentRoomId = room.id;
+        socket.emit('room_joined', { room: room.toRoomInfo(), seatIndex });
+        room.broadcastState();
+        return;
+      }
       const isCurrentSpectator = socket.currentRoomId === room.id && room.hasSpectator(socket.userId);
       if (!isCurrentSpectator && room.password && room.password !== (data.password || '')) {
         socket.emit('error', { message: '房间密码错误' });
