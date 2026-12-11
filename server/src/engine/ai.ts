@@ -2008,6 +2008,26 @@ export async function findSmartPlay(
     if (entry?.endgameRoute?.controlProven) return;
     if (!modelPlay && local && !isFreePlay && lastPattern) {
       const position = passPosition(context, lastPattern);
+      const firstResponder = context.players.find(p => p.seatIndex === position.responders[0]);
+      const leader = context.players.find(p => p.seatIndex === context.lastPlayPlayerIndex);
+      if (lastPattern.type === PatternType.Single && local.type === PatternType.Single
+        && leader?.relation === 'opponent' && firstResponder?.relation === 'opponent'
+        && firstResponder.cardCount === 1 && controlResourceCost(local, hand, currentLevel) === 0
+        && hand.filter(card => card.rank === local.cards[0].rank).length === 1) {
+        const knowledge = buildPublicKnowledge(hand, context);
+        if (knowledge) {
+          const known = knowledge.knownBySeat[firstResponder.seatIndex];
+          const assigned = new Set(knowledge.knownBySeat.flat().map(card => card.id));
+          const possible = known.length ? known : knowledge.unseen.filter(card => !assigned.has(card.id));
+          const lastStrength = effectiveRank(lastPattern.rank, currentLevel);
+          const localStrength = effectiveRank(local.rank, currentLevel);
+          // Passing exposes this opponent to the current single before an ally can respond.
+          if (possible.some(card => {
+            const strength = effectiveRank(card.rank, currentLevel);
+            return strength > lastStrength && strength <= localStrength;
+          })) return 'last_defender';
+        }
+      }
       const next = context.players.find(p => p.seatIndex === position.nextLead);
       if (!position.partnerMayRespond && next?.relation === 'opponent' && next.cardCount <= 5
         && next.finishRank === null) return 'last_defender';
