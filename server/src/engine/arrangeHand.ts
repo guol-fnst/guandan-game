@@ -10,7 +10,7 @@ function groupCost(pattern: CardPattern): number {
 
 /** Bounded exact-cover search over legal physical groups, with a complete
  * greedy partition as the fallback. No card can be duplicated or omitted. */
-export function arrangeHand(hand: Card[], level: number): CardPattern[] {
+export function arrangeHand(hand: Card[], level: number, plays?: CardPattern[]): CardPattern[] {
   if (!hand.length) return [];
   if (hand.length > 27) throw new Error('Hand exceeds 27 cards');
   const positions = new Map(hand.map((card, i) => [card.id, i]));
@@ -19,7 +19,7 @@ export function arrangeHand(hand: Card[], level: number): CardPattern[] {
     .filter(cards => cards.length >= 4)
     .map(cards => cards.reduce((mask, card) => mask | (1 << positions.get(card.id)!), 0));
   const unique = new Map<number, { mask: number; pattern: CardPattern; cost: number }>();
-  for (const pattern of generateLegalPlays(hand, level)) {
+  for (const pattern of plays ?? generateLegalPlays(hand, level)) {
     const mask = pattern.cards.reduce((bits, card) => bits | (1 << positions.get(card.id)!), 0);
     const splitPenalty = naturalBombs.reduce((total, bomb) =>
       total + ((mask & bomb) !== 0 && (mask & bomb) !== bomb ? 120 : 0), 0);

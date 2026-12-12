@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GameRoom } from '../services/GameRoom';
 import { createDeck } from './card';
-import { generateLegalPlays, findBestPlay } from './ai';
+import { generateLegalPlays, findBestPlay, orderHintPlays } from './ai';
 import { identifyPattern } from './patterns';
 import { canBeat } from './compare';
 import { Card, GamePhase } from '../../../shared/types';
@@ -110,4 +110,82 @@ test('leading hint does not break a bomb for the longest straight', () => {
     assert.ok(!hint.some(card => card.rank === 9),
       `first hint broke the four-nines bomb: ${hint.map(card => card.rank).join(',')}`);
   } finally { room.clearPlayers(); }
+});
+
+function hintRoom(hand: Card[], last: Card[]) {
+  const room = new GameRoom('hint-order', 'p0');
+  for (let i = 0; i < 4; i++) room.addPlayer('p' + i, 'P' + i, 2, null);
+  room.startGame();
+  room.state!.currentPlayerIndex = 0;
+  room.state!.lastPlay = last.length ? identifyPattern(last, 2)! : null;
+  room.state!.lastPlayPlayerIndex = last.length ? 3 : -1;
+  room.hands.set('p0', hand);
+  return room;
+}
+
+test('hint follows cheaply without splitting consecutive pairs or spending an expensive kicker', t => {
+  const deck = createDeck();
+  const take = (rank: number, count: number) => deck.filter(c => c.rank === rank).slice(0, count);
+  const hand = [...take(4, 3), ...take(5, 2), ...take(6, 2), ...take(7, 2), ...take(9, 2), ...take(13, 2)];
+  const room = hintRoom(hand, take(3, 2));
+  t.after(() => room.clearPlayers());
+  const first = room.getHintCards('p0');
+  assert.deepEqual(first.map(c => c.rank), [9, 9]);
+  assert.deepEqual(room.getHintCards('p0', first.map(c => c.id).reverse()).map(c => c.rank), [13, 13]);
+});
+
+test('hint shows different ranks before suit variants and keeps every physical choice', t => {
+  const deck = createDeck();
+  const take = (rank: number, count: number) => deck.filter(c => c.rank === rank).slice(0, count);
+  const hand = [...take(4, 3), ...take(8, 3), ...take(12, 1)];
+  const room = hintRoom(hand, take(3, 2));
+  t.after(() => room.clearPlayers());
+  const options: Card[][] = [];
+  let ids: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const cards = room.getHintCards('p0', ids);
+    options.push(cards);
+    ids = cards.map(c => c.id);
+  }
+  assert.deepEqual(options.slice(0, 2).map(cards => cards[0].rank), [4, 8]);
+  assert.equal(new Set(options.map(cards => cards.map(c => c.id).sort().join(','))).size, 6);
+  assert.deepEqual(room.getHintCards('p0', ids), options[0]);
+  assert.deepEqual(room.getHintCards('p0', [999]), options[0]);
+});
+
+test('ordinary response precedes wildcard and bomb, but going out takes priority', t => {
+  const deck = createDeck();
+  const take = (rank: number, count: number) => deck.filter(c => c.rank === rank).slice(0, count);
+  const wild = take(2, 2)[1];
+  const hand = [wild, ...take(4, 1), ...take(9, 2), ...take(11, 4)];
+  const room = hintRoom(hand, take(3, 2));
+  t.after(() => room.clearPlayers());
+  assert.deepEqual(room.getHintCards('p0').map(c => c.rank), [9, 9]);
+  room.hands.set('p0', take(11, 4));
+  assert.equal(room.getHintCards('p0').length, 4);
+  room.hands.set('p0', [wild, ...take(4, 1)]);
+  assert.equal(room.getHintCards('p0').length, 2);
+});
+
+test('leading hint keeps an arranged straight intact even if it contains a level card', t => {
+  const deck = createDeck();
+  const cards = [2, 3, 4, 5, 6, 13, 16].map(rank => deck.find(c => c.rank === rank
+    && (rank !== 4 || c.suit === 'C'))!);
+  const room = hintRoom(cards, []);
+  t.after(() => room.clearPlayers());
+  const first = room.getHintCards('p0');
+  assert.ok(first.length === 5 || (first.length === 1 && first[0].rank === 13));
+});
+
+test('the next opponent reporting one changes an ordinary low follow to a blocking single', () => {
+  const deck = createDeck();
+  const hand = [4, 9, 16].map(rank => deck.find(c => c.rank === rank)!);
+  const options = generateLegalPlays(hand, 2);
+  const context = {
+    selfSeatIndex: 0, partnerSeatIndex: 2, lastPlayPlayerIndex: 3, roundNumber: 1,
+    teamLevels: [2, 2] as [number, number], leadingTeam: 0 as const, recentActions: [],
+    players: [{ seatIndex: 1, relation: 'opponent' as const, cardCount: 1, finishRank: null }],
+  };
+  assert.equal(orderHintPlays(options, hand, 2, false)[0].rank, 4);
+  assert.equal(orderHintPlays(options, hand, 2, false, options, [], context)[0].rank, 16);
 });

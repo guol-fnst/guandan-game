@@ -8,7 +8,8 @@ import { identifyPattern, isValidPlay, declarePatterns } from '../engine/pattern
 import { canBeat, canFreePlay } from '../engine/compare';
 import { getTeam, getLevelDelta, canResistTribute, selectTributeCard, selectReturnTributeCard, isValidReturnTributeCard } from '../engine/rules';
 import type { AiDecisionTrace } from '../engine/ai';
-import { findSmartPlay, generateLegalPlays, orderHintPlays } from '../engine/ai';
+import { findSmartPlay, generateLegalPlays } from '../engine/ai';
+import { hintKey, orderHintPlays } from '../engine/hints';
 import type { AiDecisionContext, AiRecentAction, AiStrategyPlan, AiStrategyMemory } from '../engine/llmAi';
 import { DEFAULT_AI_SELECTION } from '../engine/llmAi';
 import { recordAiDecision } from '../engine/aiTelemetry';
@@ -34,6 +35,7 @@ export class GameRoom {
   currentLevel: number = Rank.Two;
   turnTimer: ReturnType<typeof setTimeout> | null = null;
   private turnGeneration = 0;
+  private hintCycle?: { key: string; cards: Card[][]; indices: Map<string, number> };
   private preparedPlay: CardPattern | null | undefined;
   recentActions: AiRecentAction[] = [];
   private aiStrategyMemory = new Map<string, AiStrategyMemory>();
@@ -330,34 +332,23 @@ export class GameRoom {
     if (playerIdx !== this.state.currentPlayerIndex) return [];
     const hand = this.hands.get(playerId) || [];
     const isFreePlay = canFreePlay(this.state.lastPlay, this.state.passCount);
-    const allPlays = generateLegalPlays(hand, this.state.currentLevel);
-    let legalPlays = allPlays;
-    if (!isFreePlay && this.state.lastPlay) {
-      legalPlays = legalPlays.filter(pattern =>
-        canBeat(pattern, this.state!.lastPlay!, this.state!.currentLevel)
-      );
+    const { currentLevel, lastPlay } = this.state;
+    const key = [playerId, currentLevel, hintKey(hand.map(c => c.id)),
+      isFreePlay, lastPlay?.type, lastPlay?.rank, lastPlay?.length, this.state.lastPlayPlayerIndex].join('|');
+    // Freeze one ordering per turn. Re-running a time-bounded partition search
+    // on every click could skip a choice or return a selection twice.
+    if (this.hintCycle?.key !== key) {
+      const all = generateLegalPlays(hand, currentLevel);
+      const legal = isFreePlay ? all : all.filter(p => canBeat(p, lastPlay, currentLevel));
+      const groups = legal.length > 1 ? arrangeHand(hand, currentLevel, all) : [];
+      const cards = orderHintPlays(legal, hand, currentLevel, isFreePlay, all, groups,
+        this.getAiDecisionContext(playerIdx)).map(p => p.cards);
+      const indices = new Map(cards.map((set, i) => [hintKey(set.map(c => c.id)), i]));
+      this.hintCycle = { key, cards, indices };
     }
-    // A wildcard card set may have several legal declarations. The hint UI
-    // selects physical cards only, so cycle each distinct card set once.
-    const seenCardSets = new Set<string>();
-    legalPlays = legalPlays.filter(pattern => {
-      const key = pattern.cards.map(card => card.id).sort((a, b) => a - b).join(',');
-      if (seenCardSets.has(key)) return false;
-      seenCardSets.add(key);
-      return true;
-    });
-    if (legalPlays.length === 0) return [];
-
-    // Order the cycle by the rule-based AI's preference: the first hint is the
-    // heuristic's own play, later presses walk progressively weaker options.
-    legalPlays = orderHintPlays(legalPlays, hand, this.state.currentLevel, isFreePlay, allPlays);
-
-    const selectionKey = [...currentCardIds].sort((a, b) => a - b).join(',');
-    const currentIndex = legalPlays.findIndex(pattern =>
-      pattern.cards.map(card => card.id).sort((a, b) => a - b).join(',') === selectionKey
-    );
-    const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % legalPlays.length : 0;
-    return legalPlays[nextIndex].cards;
+    const { cards, indices } = this.hintCycle;
+    const index = indices.get(hintKey(currentCardIds)) ?? -1;
+    return cards.length ? cards[(index + 1) % cards.length] : [];
   }
 
   startGame() {
@@ -675,6 +666,7 @@ export class GameRoom {
   private startTurn() {
     if (!this.state) return;
     const generation = ++this.turnGeneration;
+    this.hintCycle = undefined;
     this.preparedPlay = undefined;
     if (this.turnTimer) clearTimeout(this.turnTimer);
     this.turnTimer = null;
