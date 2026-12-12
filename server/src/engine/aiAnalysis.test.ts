@@ -1853,3 +1853,32 @@ test('free lead clears a safe group against two short opponents and keeps single
   const noHigherSingle = contextFor([hand, take(Rank.Queen, 2), partner, left]);
   assert.equal(enforceTeamStrategy(levelCard, plays, hand, null, true, Rank.Ace, noHigherSingle), levelCard);
 });
+
+test('feed plan compares the actual pair rank with the last two public partner cards', async () => {
+  const deck = createDeck();
+  const take = (rank: Rank, n: number) => deck.filter(c => c.rank === rank).slice(0, n);
+  const partner = take(Rank.Seven, 2);
+  for (const rank of [Rank.Five, Rank.Nine]) {
+    const hand = [...take(rank, 2), ...take(Rank.Three, 1)];
+    const context = contextFor([hand, take(Rank.Six, 3), partner, take(Rank.Ten, 3)]);
+    context.publicTransfers = partner.map(card => ({ fromSeat: 1, toSeat: 2, card }));
+    const all = generateLegalPlays(hand, Rank.Two);
+    const result = await analyzeDecision(hand, all, all, null, Rank.Two, context, findBestPlay,
+      { maxSamples: 0, random: () => 0.5 });
+    assert.equal(result.teamPlan?.feedType, rank === Rank.Five ? PatternType.Pair : PatternType.Single);
+  }
+});
+
+test('two-card pair exit risk is independent of a repeated random draw', async () => {
+  const deck = createDeck();
+  const take = (rank: Rank, n: number) => deck.filter(c => c.rank === rank).slice(0, n);
+  const hand = [...take(Rank.Five, 2), ...take(Rank.Nine, 2)];
+  const context = contextFor([hand, take(Rank.Seven, 2), take(Rank.Three, 1), take(Rank.Four, 1)]);
+  const all = generateLegalPlays(hand, Rank.Two);
+  const pairs = all.filter(p => p.type === PatternType.Pair);
+  const result = await analyzeDecision(hand, all, pairs, null, Rank.Two, context, findBestPlay,
+    { generateReplies: generateLegalPlays, maxSamples: 0, random: () => 0.5 });
+  for (const pair of pairs) {
+    assert.equal(result.candidates[analysisKey(pair)].replyFinishRisk?.rate, pair.rank === Rank.Five ? 4 / 9 : 0);
+  }
+});

@@ -1,7 +1,10 @@
 import { Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/types';
+import { pairBelief, retentionWeight } from './pairBelief';
 import { createDeck, effectiveRank } from './card';
 import { canBeat, isBombPattern } from './compare';
 import type { AiDecisionContext, AiRecentAction } from './llmAi';
+
+export const LOCAL_ACTION_LIMIT = 40;
 
 export type ChoosePlay = (
   hand: Card[], last: CardPattern | null, free: boolean, level: number,
@@ -178,7 +181,7 @@ export function forecastTrick(hand: Card[], candidates: CardPattern[], last: Car
   for (let sample = 0; sample < (deals?.length ?? 8) && performance.now() < deadline; sample++) {
     const deal = deals ? deals[sample] : sampleHiddenHandsWeighted(hand, context, knowledge, level, random, 2);
     if (!deal) break;
-    const weight = deals ? behaviorConsistencyWeight(deal, context, level) : 1;
+    const weight = deals ? dealWeight(deal, context, level) : 1;
     weightSum += weight;
     // Build each seat's responses once per deal, using only that seat's hand.
     const replies = deal.map((cards, seat) => {
@@ -695,6 +698,12 @@ export function behaviorConsistencyWeight(sampled: Card[][], context: AiDecision
   return Math.exp(Math.max(-6, logWeight));
 }
 
+// Apply the same retention prior to complete enumeration and sampled deals.
+function dealWeight(deal: Card[][], context: AiDecisionContext, level: number) {
+  return deal.reduce((weight, cards, seat) => seat === context.selfSeatIndex
+    ? weight : weight * retentionWeight(cards, level), behaviorConsistencyWeight(deal, context, level));
+}
+
 /** Draw several public-count-consistent deals and softly prefer those which
  * better explain opponent-led passes. No deal is rejected solely for a pass. */
 export function sampleHiddenHandsWeighted(
@@ -705,7 +714,7 @@ export function sampleHiddenHandsWeighted(
   for (let index = 0; index < proposals; index++) {
     const hands = sampleHiddenHands(hand, context, knowledge, random);
     if (!hands) return null;
-    choices.push({ hands, weight: behaviorConsistencyWeight(hands, context, level) });
+    choices.push({ hands, weight: dealWeight(hands, context, level) });
   }
   const total = choices.reduce((sum, choice) => sum + choice.weight, 0);
   let pick = random() * total;
@@ -724,29 +733,39 @@ export interface SeatBelief {
   highControlProbability: number;
 }
 
+function twoCardBeliefs(context: AiDecisionContext, knowledge: PublicKnowledge, level: number) {
+  return new Map(context.players.filter(p => p.relation !== 'self'
+    && p.finishRank === null && p.cardCount === 2)
+    .map(p => [p.seatIndex, pairBelief(knowledge, p.seatIndex, level)]));
+}
+
 export function inferSeatBeliefs(
   hand: Card[], context: AiDecisionContext, level: number,
   deadline: number, random: () => number = Math.random,
 ): SeatBelief[] {
   const knowledge = buildPublicKnowledge(hand, context);
   if (!knowledge) return [];
+  return estimateBeliefs(hand, context, level, deadline, random, knowledge, twoCardBeliefs(context, knowledge, level));
+}
+
+function estimateBeliefs(
+  hand: Card[], context: AiDecisionContext, level: number, deadline: number,
+  random: () => number, knowledge: PublicKnowledge, pairs: ReturnType<typeof twoCardBeliefs>,
+): SeatBelief[] {
   const totals = context.players.filter(p => p.relation !== 'self' && p.finishRank === null)
-    .map(player => ({ player, pairs: 0, controls: 0 }));
+    .map(player => ({ player, controls: 0 }));
   let samples = 0;
   for (; samples < 16 && performance.now() < deadline; samples++) {
     const deal = sampleHiddenHandsWeighted(hand, context, knowledge, level, random);
     if (!deal) break;
     for (const total of totals) {
       const cards = deal[total.player.seatIndex];
-      if (cards.length === 2 && (cards[0].rank === cards[1].rank
-        || (cards.every(card => card.rank <= Rank.Ace)
-          && cards.some(card => card.rank === level && card.suit === Suit.Heart)))) total.pairs++;
       if (cards.some(card => effectiveRank(card.rank, level) >= effectiveRank(Rank.Ace, level))) total.controls++;
     }
   }
   if (!samples) return [];
-  return totals.map(({ player, pairs, controls }) => ({ seat: player.seatIndex, samples,
-    pairProbability: player.cardCount === 2 ? pairs / samples : undefined,
+  return totals.map(({ player, controls }) => ({ seat: player.seatIndex, samples,
+    pairProbability: pairs.get(player.seatIndex)?.probability,
     highControlProbability: controls / samples }));
 }
 
@@ -1118,15 +1137,22 @@ export async function analyzeDecision(
           group.cards.every(card => !used.has(card.id))).map(group => group.cards.length)) } };
   };
   for (const [index, play] of candidates.entries()) {
-    if (index < 40 || routes[analysisKey(play)]) estimateCandidate(play);
+    if (index < LOCAL_ACTION_LIMIT || routes[analysisKey(play)]) estimateCandidate(play);
   }
-  analysis.seatBeliefs = context
-    ? inferSeatBeliefs(hand, context, level, Math.min(deadline, start + 140), options.random) : [];
-  const partnerBelief = analysis.seatBeliefs.find(belief => belief.seat === context?.partnerSeatIndex);
-  if (analysis.teamPlan?.goal === 'feed_partner' && partnerBelief && partnerBelief.samples >= 8
-    && partnerBelief.pairProbability !== undefined && partnerBelief.pairProbability < 0.35) {
-    analysis.teamPlan = { goal: 'feed_partner', feedType: PatternType.Single,
-      reason: '公开行为加权的抽样更支持两张散单；优先尝试送单，仍比较送对路线' };
+  const knowledge = context ? buildPublicKnowledge(hand, context) : null;
+  const pairs: ReturnType<typeof twoCardBeliefs> = context && knowledge
+    ? twoCardBeliefs(context, knowledge, level) : new Map();
+  analysis.seatBeliefs = context && knowledge
+    ? estimateBeliefs(hand, context, level, Math.min(deadline, start + 140), options.random ?? Math.random, knowledge, pairs)
+    : [];
+  const partner = context && pairs.get(context.partnerSeatIndex);
+  if (partner && analysis.teamPlan?.goal === 'feed_partner') {
+    const bestFeed = Math.max(0, ...allPlays.filter(p => p.type === PatternType.Pair)
+      .map(p => partner.beats(p.rank)));
+    if (bestFeed < 0.35) {
+      analysis.teamPlan = { goal: 'feed_partner', feedType: PatternType.Single,
+        reason: '队友用最后两张接住我方对子的估计概率较低，优先比较送单路线' };
+    }
   }
   analysis.teamRoutes = buildTeamRoutes(hand, allPlays, candidates, last, level, context,
     analysis.candidates, options.generateReplies);
@@ -1140,7 +1166,6 @@ export async function analyzeDecision(
   // active deal is too large for rollout. All candidates face the same deals.
   if (context && options.generateReplies
     && context.players.some(p => p.relation === 'opponent' && p.finishRank === null && p.cardCount <= 5)) {
-    const knowledge = buildPublicKnowledge(hand, context);
     const riskDeadline = Math.min(deadline, performance.now() + 40);
     let samples = 0;
     const hits = candidates.map(() => 0);
@@ -1156,9 +1181,17 @@ export async function analyzeDecision(
       });
       samples++;
     }
+    // Against a pair only a two-card opponent can finish with a pair.
+    // A four/five-card bomb can also finish, so keep joint samples then.
+    const threats = context.players.filter(p => p.relation === 'opponent' && p.finishRank === null);
+    const pairThreats = threats.filter(p => p.cardCount === 2);
+    const solePairThreat = pairThreats.length === 1 && !threats.some(p => [4, 5].includes(p.cardCount))
+      ? pairs.get(pairThreats[0].seatIndex) : undefined;
     if (samples >= 8) candidates.forEach((play, i) => {
       if (analysis.candidates[analysisKey(play)]) {
-        analysis.candidates[analysisKey(play)].replyFinishRisk = { samples, rate: hits[i] / samples };
+        analysis.candidates[analysisKey(play)].replyFinishRisk = { samples,
+          rate: solePairThreat && play.type === PatternType.Pair && play.length < hand.length
+            ? solePairThreat.beats(play.rank) : hits[i] / samples };
       }
     });
   }
@@ -1171,12 +1204,11 @@ export async function analyzeDecision(
   // Entire active deal must be small, not merely the current player's hand.
   if (!context || context.players.reduce((sum, player) => sum + player.cardCount, 0) > 24
     || hand.length > 10) return finish();
-  const knowledge = buildPublicKnowledge(hand, context);
   if (!knowledge) { analysis.simulation.status = 'incomplete_public_history'; return finish(); }
 
   const roots: Array<CardPattern | null> = [];
   const shapes = new Set<string>();
-  const structurallyOrdered = [...candidates.slice(0, 40)].sort((a, b) =>
+  const structurallyOrdered = [...candidates.slice(0, LOCAL_ACTION_LIMIT)].sort((a, b) =>
     analysis.candidates[analysisKey(a)].remainingTurns.turns
       - analysis.candidates[analysisKey(b)].remainingTurns.turns);
   // Keep distinct plans in the small rollout budget: probe, control, feed,
@@ -1221,7 +1253,7 @@ export async function analyzeDecision(
     const sampled = deals ? deals[sample]
       : sampleHiddenHandsWeighted(hand, context, knowledge, level, options.random);
     if (!sampled) { analysis.simulation.status = 'inconsistent_public_state'; break; }
-    const sampleWeight = deals ? behaviorConsistencyWeight(sampled, context, level) : 1;
+    const sampleWeight = deals ? dealWeight(sampled, context, level) : 1;
     const replyBranches: Array<ReplyBranch | undefined> = [undefined];
     if (options.generateReplies && context.players.reduce((n, p) => n + p.cardCount, 0) <= 12) {
       replyBranches.push({ mode: 'control', generate: options.generateReplies },

@@ -8,7 +8,7 @@ import { provenHeadsUpPlay } from './headsUp';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
 import type { AiDecisionContext, AiStrategyPlan } from './llmAi';
 import { analyzeDecision, analyzeEndgameRoutes, analysisKey, buildPublicKnowledge, buildTeamPlan, buildTeamRoutes, createTurnEstimator, forecastTrick, forecastTwoTricks, twoTrickGain, decisionTempo, enforceReportedNextPlayerMaximum, passPosition, publicControlEvidence, rankBombChanges, resourceCost, tailControlCost } from './aiAnalysis';
-import { improvesTrickRoute } from './aiAnalysis';
+import { improvesTrickRoute, LOCAL_ACTION_LIMIT } from './aiAnalysis';
 import type { DecisionAnalysis, SampleResult, TeamPlan, PublicKnowledge } from './aiAnalysis';
 
 export { enforceReportedNextPlayerMaximum, passPosition } from './aiAnalysis';
@@ -1792,8 +1792,8 @@ export async function findSmartPlay(
       ruleResult, legalPlays, hand, lastPattern, isFreePlay, currentLevel, context,
     );
   }
-  // The hint system keeps every physical action. The model sees every distinct
-  // declared strategy, with equivalent deck-copy/suit choices compressed.
+  // Keep physical actions for hints. Rank a wider pool locally before
+  // applying the smaller prompt budget to model-assisted decisions.
   const completeLegalPlays = legalPlays;
   const safeRuleResult = ruleResult && legalPlays.some(play => analysisKey(play) === analysisKey(ruleResult))
     ? ruleResult : legalPlays[0] || null;
@@ -1823,7 +1823,7 @@ export async function findSmartPlay(
       if (sorted[0].f[goal] !== sorted[sorted.length - 1].f[goal]) routeKeys.add(analysisKey(sorted[0].play));
     }
   }
-  const compressed = limitModelCandidates(completeCompressed, MODEL_ACTION_LIMIT, routeKeys);
+  const compressed = limitModelCandidates(completeCompressed, LOCAL_ACTION_LIMIT, routeKeys);
   legalPlays = retainNextPlayerReportMaximum(
     compressed.plays, completeLegalPlays, currentLevel, context,
   );
@@ -1838,10 +1838,6 @@ export async function findSmartPlay(
     else legalPlays.push(safeRuleResult);
     equivalentCountByPlay.set(safeRuleResult, 1);
   }
-  const handCombinations = isFreePlay ? compressed : limitModelCandidates(compressCandidatesForModel(
-    orderCandidates(dedupeStrategicPlays(allPlays), hand, currentLevel, true, context, undefined, allPlays),
-    currentLevel,
-  ));
   const analysis = await analyzeDecision(
     hand, allPlays, legalPlays, isFreePlay ? null : lastPattern,
     currentLevel, context, findBestPlay, { generateReplies: generateLegalPlays },
@@ -2055,25 +2051,42 @@ export async function findSmartPlay(
     return betterPartition ? 'team_baseline' : undefined;
   };
 
+  const finishLocal = () => {
+    const final = prepared;
+    corrections = localNotes;
+    const grounded = groundStrategyPlan(hand, allPlays, final, analysis);
+    if (grounded) onPlan?.(grounded);
+    onDecision?.({ ...executedEvidence(final), divergence: divergence(final), source: 'local', routes: routeGoals(final), corrections,
+      trickSamples: analysis.trickForecast?.[key(final)]?.samples, corrected:
+      (final ? analysisKey(final) : 'PASS') !== (fallbackResult ? analysisKey(fallbackResult) : 'PASS') });
+    return final;
+  };
+  if (options.useModel === false) return finishLocal();
   const primary = normalizeAiSelection(
     (selection ?? DEFAULT_AI_SELECTION).provider, (selection ?? DEFAULT_AI_SELECTION).model,
   );
   const models = [primary, { provider: 'fueternal' as const, model: HW_AI_MODEL },
     { provider: 'local' as const, model: LOCAL_AI_MODEL }, normalizeAiSelection('deepseek', '')]
     .filter((model, index, all) => all.findIndex(other => other.provider === model.provider) === index);
+  if (prepared) routeKeys.add(analysisKey(prepared));
+  const prompt = limitModelCandidates({ plays: legalPlays, equivalentCounts }, MODEL_ACTION_LIMIT, routeKeys);
+  const handCombinations = isFreePlay ? prompt : limitModelCandidates(compressCandidatesForModel(
+    orderCandidates(dedupeStrategicPlays(allPlays), hand, currentLevel, true, context, undefined, allPlays),
+    currentLevel,
+  ));
   // Three 20s attempts fit inside the 90s turn watchdog.
-  for (const model of options.useModel === false ? [] : models) {
+  for (const model of models) {
     try {
       const llmResult = await llmFindBestPlay(
         hand,
-        legalPlays,
+        prompt.plays,
         lastPattern,
         isFreePlay,
         currentLevel,
         context,
         model,
         analysis,
-        equivalentCounts,
+        prompt.equivalentCounts,
         handCombinations.plays,
         handCombinations.equivalentCounts,
         undefined,
@@ -2100,14 +2113,7 @@ export async function findSmartPlay(
     } catch {}
   }
 
-  const final = prepared;
-  corrections = localNotes;
-  const grounded = groundStrategyPlan(hand, allPlays, final, analysis);
-  if (grounded) onPlan?.(grounded);
-  onDecision?.({ ...executedEvidence(final), divergence: divergence(final), source: 'local', routes: routeGoals(final), corrections,
-    trickSamples: analysis.trickForecast?.[key(final)]?.samples, corrected:
-    (final ? analysisKey(final) : 'PASS') !== (fallbackResult ? analysisKey(fallbackResult) : 'PASS') });
-  return final;
+  return finishLocal();
 }
 
 export function isForcedAiDecision(playableCount: number, isFreePlay: boolean): boolean {
