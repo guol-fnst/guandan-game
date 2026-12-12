@@ -1,3 +1,4 @@
+import CardFan from '../components/CardFan';
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore, useGameStore } from '../stores/gameStore';
@@ -187,28 +188,22 @@ export default function Lobby() {
   };
 
   return (
-    <div className="lobby-page" style={styles.container}>
-      <header style={styles.header}>
-        <div>
-          <h2 style={styles.logo}>🃏 掼蛋大厅</h2>
-          <span style={styles.user}>欢迎, {username}</span>
-          <span style={styles.version}>版本 {GIT_VERSION}</span>
-        </div>
-        <div style={styles.headerActions}>
-          <button className="btn-secondary" onClick={refreshRooms}>刷新</button>
-          <button className="btn-danger" onClick={handleLogout}>退出登录</button>
-        </div>
+    <div className="lobby-page felt-page">
+      <header className="lobby-header">
+        <h1>掼蛋大厅</h1>
+        <span>{username}</span>
+        <button className="btn-secondary" onClick={handleLogout}>退出登录</button>
       </header>
-
-      <div style={styles.content}>
-        <div style={styles.left}>
-          <button className="btn-primary" style={styles.createBtn} onClick={openCreateRoom}>
-            + 创建房间
-          </button>
-
+      <main className="lobby-content">
+        <div className="lobby-banner">
+          <CardFan />
+          <h2>开一桌掼蛋</h2>
+          <p>邀请朋友入座，空位由 AI 补齐</p>
+          <button className="btn-primary" onClick={openCreateRoom}>＋ 创建房间</button>
+        </div>
           {showCreate && (
             <div style={styles.modal}>
-              <div style={styles.modalContent}>
+              <div className="lobby-dialog" role="dialog" aria-modal="true" style={styles.modalContent}>
                 <h3>创建房间</h3>
                 <input
                   type="text"
@@ -225,9 +220,11 @@ export default function Lobby() {
                   onChange={(e) => setRoomPass(e.target.value)}
                   style={styles.input}
                 />
-                <label style={styles.fieldLabel}>比赛最多副数（0：不限，打到 A 级通关）<input type="number" min="0" max="10000" value={maxRounds} onChange={e => setMaxRounds(e.target.value)} /></label>
-                <label style={styles.fieldLabel}>比赛分钟数（0不限，打完当前副结算）<input type="number" min="0" max="10000" value={maxMinutes} onChange={e => setMaxMinutes(e.target.value)} /></label>
+                <label style={styles.fieldLabel}>最多副数（0 为不限）<input type="number" min="0" max="10000" value={maxRounds} onChange={e => setMaxRounds(e.target.value)} /></label>
+                <label style={styles.fieldLabel}>比赛时长（分钟，0 为不限，打完当前副结算）<input type="number" min="0" max="10000" value={maxMinutes} onChange={e => setMaxMinutes(e.target.value)} /></label>
                 <label style={styles.fieldLabel}><span><input type="checkbox" checked={tripleDoublePenalty} onChange={e => setTripleDoublePenalty(e.target.checked)} />连续三副双上退2级（地方玩法）</span></label>
+                <label style={styles.fieldLabel}><span><input type="checkbox" checked={aiUseLLM} onChange={e => setAiUseLLM(e.target.checked)} /> 大模型辅助 AI 决策</span></label>
+                {aiUseLLM ? <>
                 <label style={styles.fieldLabel}>
                   <span>模型提供商</span>
                   <select
@@ -264,7 +261,7 @@ export default function Lobby() {
                     <button type="button" className="btn-secondary" onClick={() => loadAiModels(aiProvider)}>重试</button>
                   </div>
                 )}
-                <label style={styles.fieldLabel}><span><input type="checkbox" checked={aiUseLLM} onChange={e => setAiUseLLM(e.target.checked)} />智能 AI（调用大模型辅助决策，默认开启；关闭后使用本地规则 AI）</span></label>
+                </> : <small>使用本地规则 AI</small>}
                 {info && <p style={styles.error}>{info}</p>}
                 <div style={styles.modalBtns}>
                   <button
@@ -280,7 +277,7 @@ export default function Lobby() {
 
           {showJoinPass && (
             <div style={styles.modal}>
-              <div style={styles.modalContent}>
+              <div className="lobby-dialog" role="dialog" aria-modal="true" style={styles.modalContent}>
                 <h3>输入房间密码</h3>
                 <input
                   type="password"
@@ -297,16 +294,18 @@ export default function Lobby() {
               </div>
             </div>
           )}
-        </div>
-
-        <div style={styles.roomList}>
-          <h3 style={styles.listTitle}>房间列表</h3>
+        <section className="room-list">
+          <div className="list-head">
+            <h2>房间列表 <small>{rooms.length}</small></h2>
+            <button className="btn-secondary" onClick={refreshRooms}>刷新</button>
+          </div>
+          {info && !showCreate && !showJoinPass && <p role="alert">{info}</p>}
           {rooms.length === 0 ? (
-            <p style={styles.empty}>暂无房间，创建一个吧!</p>
+            <p className="lobby-empty">暂时没有房间</p>
           ) : (
             rooms.map((room) => (
-              <div key={room.id} style={styles.roomItem}>
-                <div style={styles.roomInfo}>
+              <div key={room.id} className="lobby-room" style={styles.roomItem}>
+                <div className="room-details" style={styles.roomInfo}>
                   <span style={styles.roomName}>{room.name}</span>
                   <span style={styles.roomMeta}>
                     {room.hasPassword ? '🔒 ' : ''}等级{room.level} | {room.playerCount}人/{room.maxPlayers}人 | {room.phase === GamePhase.Waiting ? '开局自动补 AI' : room.aiCount > 0 ? `AIx${room.aiCount}` : '全真人'} | {PROVIDER_LABELS[room.aiProvider]}/{room.aiModel}
@@ -345,69 +344,19 @@ export default function Lobby() {
                   </button>
                 )}
                 {room.phase === GamePhase.Waiting && room.playerCount >= room.maxPlayers && (
-                  <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.5)' }}>等待房主开局</span>
+                  <span style={{ fontSize: 12, color: '#bcdbd2' }}>等待房主开局</span>
                 )}
               </div>
             ))
           )}
-        </div>
-      </div>
+        </section>
+        <small className="lobby-version">版本 {GIT_VERSION}</small>
+      </main>
     </div>
   );
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  container: {
-    height: '100vh',
-    display: 'flex',
-    flexDirection: 'column',
-    background: 'linear-gradient(135deg, #0a4a2e 0%, #164a30 100%)',
-  },
-  header: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: '16px 24px',
-    background: 'rgba(0,0,0,0.15)',
-    borderBottom: '1px solid rgba(255,255,255,0.1)',
-  },
-  headerActions: {
-    display: 'flex',
-    gap: 10,
-    alignItems: 'center',
-  },
-  logo: {
-    fontSize: 22,
-    color: '#e6b422',
-    margin: 0,
-  },
-  user: {
-    fontSize: 13,
-    color: 'rgba(255,255,255,0.6)',
-    marginLeft: 12,
-  },
-  version: {
-    fontSize: 11,
-    color: 'rgba(255,255,255,0.42)',
-    marginLeft: 10,
-  },
-  content: {
-    flex: 1,
-    display: 'flex',
-    padding: 20,
-    gap: 20,
-    overflow: 'hidden',
-  },
-  left: {
-    width: 200,
-    flexShrink: 0,
-  },
-  createBtn: {
-    width: '100%',
-    padding: '12px',
-    fontSize: 15,
-    borderRadius: 10,
-  },
   modal: {
     position: 'fixed',
     inset: 0,
@@ -420,7 +369,7 @@ const styles: Record<string, React.CSSProperties> = {
   modalContent: {
     maxHeight: '90vh',
     overflowY: 'auto',
-    background: '#1a4a2e',
+    background: '#103f38',
     borderRadius: 14,
     padding: 24,
     width: 380,
@@ -444,7 +393,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '9px 10px',
     border: '1px solid rgba(255,255,255,0.3)',
     borderRadius: 6,
-    background: '#285c42',
+    background: '#18524a',
     color: '#fff',
     fontSize: 13,
     outline: 'none',
@@ -461,20 +410,6 @@ const styles: Record<string, React.CSSProperties> = {
     display: 'flex',
     gap: 8,
     justifyContent: 'flex-end',
-  },
-  roomList: {
-    flex: 1,
-    overflow: 'auto',
-  },
-  listTitle: {
-    fontSize: 16,
-    marginBottom: 12,
-    color: 'rgba(255,255,255,0.7)',
-  },
-  empty: {
-    textAlign: 'center',
-    color: 'rgba(255,255,255,0.4)',
-    padding: 40,
   },
   roomItem: {
     display: 'flex',
@@ -496,7 +431,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   roomMeta: {
     fontSize: 12,
-    color: 'rgba(255,255,255,0.5)',
+    color: '#bcdbd2',
   },
   error: {
     color: '#ff6b6b',

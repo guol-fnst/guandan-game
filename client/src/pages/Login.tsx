@@ -1,3 +1,4 @@
+import CardFan from '../components/CardFan';
 import { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuthStore } from '../stores/gameStore';
@@ -48,127 +49,31 @@ export default function Login() {
   };
 
   return (
-    <div className="login-page" style={styles.container}>
-      <div className="login-card" style={styles.card}>
-        <h1 style={styles.title}>掼 蛋</h1>
-        <p style={styles.subtitle}>在线对战</p>
-
-        <div style={styles.tabs}>
-          <button
-            style={{ ...styles.tab, ...(tab === 'login' ? styles.tabActive : {}) }}
-            onClick={() => setTab('login')}
-          >
-            登录
-          </button>
-          <button
-            style={{ ...styles.tab, ...(tab === 'register' ? styles.tabActive : {}) }}
-            onClick={() => setTab('register')}
-          >
-            注册
-          </button>
+    <main className="login-page felt-page">
+      <div className="login-stage">
+        <div className="login-brand">
+          <CardFan />
+          <h1>掼蛋</h1>
+          <p>四人组队 · 在线对战</p>
         </div>
-
-        <div style={styles.form}>
-          <input
-            type="text"
-            placeholder="用户名"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            style={styles.input}
-            onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
-          />
-          <input
-            type="password"
-            placeholder="密码"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            style={styles.input}
-            onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
-          />
-          {error && <p style={styles.error}>{error}</p>}
-          <button className="btn-primary" onClick={handleSubmit} style={styles.btn}>
-            {tab === 'login' ? '登 录' : '注 册'}
-          </button>
-        </div>
+        <form className="login-card" onSubmit={e => { e.preventDefault(); handleSubmit(); }}>
+          <div className="login-tabs">
+            {(['login', 'register'] as const).map(mode =>
+              <button type="button" key={mode} aria-pressed={tab === mode}
+                onClick={() => { setTab(mode); setError(''); }}>
+                {mode === 'login' ? '登录' : '注册'}
+              </button>)}
+          </div>
+          <label>用户名<input type="text" autoComplete="username" placeholder="用户名"
+            value={username} onChange={e => setUsername(e.target.value)} /></label>
+          <label>密码<input type="password" placeholder="密码"
+            autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
+            value={password} onChange={e => setPassword(e.target.value)} /></label>
+          {error && <p role="alert">{error}</p>}
+          <button className="btn-primary" type="submit">{tab === 'login' ? '登录大厅' : '注册账号'}</button>
+        </form>
       </div>
-      <span style={styles.version}>版本 {GIT_VERSION}</span>
-    </div>
+      <small>版本 {GIT_VERSION}</small>
+    </main>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    height: '100vh',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    background: 'linear-gradient(135deg, #0a4a2e 0%, #1a6b42 50%, #0d3b1e 100%)',
-  },
-  card: {
-    background: 'rgba(255,255,255,0.08)',
-    backdropFilter: 'blur(20px)',
-    borderRadius: 20,
-    padding: '40px',
-    width: 360,
-    boxShadow: '0 20px 60px rgba(0,0,0,0.3)',
-  },
-  title: {
-    fontSize: 42,
-    textAlign: 'center',
-    color: '#e6b422',
-    marginBottom: 4,
-    letterSpacing: 12,
-  },
-  subtitle: {
-    fontSize: 14,
-    textAlign: 'center',
-    color: 'rgba(255,255,255,0.5)',
-    marginBottom: 28,
-  },
-  tabs: {
-    display: 'flex',
-    gap: 8,
-    marginBottom: 20,
-  },
-  tab: {
-    flex: 1,
-    padding: '8px',
-    background: 'rgba(255,255,255,0.06)',
-    color: 'rgba(255,255,255,0.5)',
-    borderRadius: 8,
-    fontSize: 14,
-  },
-  tabActive: {
-    background: 'rgba(230,180,34,0.2)',
-    color: '#e6b422',
-  },
-  form: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 12,
-  },
-  input: {
-    width: '100%',
-  },
-  error: {
-    color: '#ff6b6b',
-    fontSize: 13,
-    textAlign: 'center',
-  },
-  btn: {
-    width: '100%',
-    padding: '12px',
-    fontSize: 16,
-    marginTop: 8,
-    borderRadius: 8,
-    background: '#e6b422',
-    color: '#333',
-  },
-  version: {
-    position: 'fixed',
-    right: 12,
-    bottom: 10,
-    color: 'rgba(255,255,255,0.45)',
-    fontSize: 11,
-  },
-};

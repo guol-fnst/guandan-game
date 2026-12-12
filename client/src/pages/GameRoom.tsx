@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuthStore, useGameStore } from '../stores/gameStore';
 import { getSocket } from '../hooks/useSocket';
@@ -58,7 +58,16 @@ export default function GameRoom() {
   const [tributeNotice, setTributeNotice] = useState('');
   const [declarations, setDeclarations] = useState<CardPattern[]>([]);
   const [spectatorDialogOpen, setSpectatorDialogOpen] = useState(false);
+  const handScroll = useRef<HTMLDivElement>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!(event.target instanceof Element && event.target.closest('.mobile-room-menu'))) setMobileMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    return () => document.removeEventListener('pointerdown', closeOutside);
+  }, [mobileMenuOpen]);
   const [replayOpen, setReplayOpen] = useState(false);
   const [actionSecondsLeft, setActionSecondsLeft] = useState<number | null>(null);
   const [inviteNotice, setInviteNotice] = useState('');
@@ -355,9 +364,20 @@ export default function GameRoom() {
         return;
       }
       clearSelection();
-      for (const c of data.cards) {
-        toggleCardSelection(c.id);
-      }
+      for (const c of data.cards) toggleCardSelection(c.id);
+      // Only move the strip for a hint, never while the player is dragging.
+      requestAnimationFrame(() => {
+        const strip = handScroll.current;
+        if (!strip || strip.scrollWidth <= strip.clientWidth) return;
+        const selected = strip.querySelectorAll<HTMLElement>('.playing-card.is-selected');
+        const bounds = strip.getBoundingClientRect();
+        const first = selected[0]?.getBoundingClientRect();
+        const last = selected[selected.length - 1]?.getBoundingClientRect();
+        if (!first || !last) return;
+        if (first.left < bounds.left || last.right > bounds.right) {
+          strip.scrollLeft += (first.left + last.right - bounds.left - bounds.right) / 2;
+        }
+      });
     };
     socket.on('hint_result', onHintResult);
 
@@ -463,6 +483,7 @@ export default function GameRoom() {
   const opponentLevel = viewingTeam === 0 ? teamBLevel : teamALevel;
   const leadingTeam = gameState?.leadingTeam || 0;
   const ownIsLeading = leadingTeam === viewingTeam;
+  const levelText = (level: number) => ({ 11: 'J', 12: 'Q', 13: 'K', 14: 'A' }[level] ?? level);
   const pendingTributeExchange = gameState?.tributeExchanges.find(exchange => exchange.returnCard === null) || null;
   const isMyReturnTribute = !isSpectator
     && gameState?.phase === 'return_tribute'
@@ -475,7 +496,7 @@ export default function GameRoom() {
     ;
   const turnMessage = gameState?.phase === 'return_tribute'
     ? (isMyReturnTribute ? '请选择一张10及以下的牌还贡' : '等待对方还贡...')
-    : (isMyTurn ? '轮到你了!' : '等待中...');
+    : (isMyTurn ? (canPass ? '轮到你跟牌' : '请先出牌') : '等待出牌');
   const playerName = (playerId: string) =>
     gameState?.players.find(player => player.id === playerId)?.name || '未知玩家';
 
@@ -521,31 +542,35 @@ export default function GameRoom() {
         <div className="duel-scoreboard" aria-label="双方当前级牌">
           <div className={`duel-score-team ${isSpectator ? (leadingTeam === 0 ? 'is-leading' : 'is-trailing') : (ownIsLeading ? 'is-leading' : 'is-trailing')}`}>
             <span>{isSpectator ? '队伍 A' : '我方'}</span>
-            <strong>{isSpectator ? teamALevel : ownLevel}<em>级</em></strong>
+            <strong>{levelText(isSpectator ? teamALevel : ownLevel)}<em>级</em></strong>
           </div>
           <span className="duel-score-vs">VS</span>
           <div className={`duel-score-team ${isSpectator ? (leadingTeam === 1 ? 'is-leading' : 'is-trailing') : (ownIsLeading ? 'is-trailing' : 'is-leading')}`}>
             <span>{isSpectator ? '队伍 B' : '对方'}</span>
-            <strong>{isSpectator ? teamBLevel : opponentLevel}<em>级</em></strong>
+            <strong>{levelText(isSpectator ? teamBLevel : opponentLevel)}<em>级</em></strong>
           </div>
-          <div className="duel-score-meta">第 {gameState?.roundNumber || 0} 局 · {isSpectator ? `队伍 ${leadingTeam === 0 ? 'A' : 'B'} 在台` : `${ownIsLeading ? '我方' : '对方'}在台`}</div>
+          <div className="duel-score-meta">{waiting ? '等待开局' : `第 ${gameState?.roundNumber || 1} 局`} · {isSpectator ? `队伍 ${leadingTeam === 0 ? 'A' : 'B'} 在台` : `${ownIsLeading ? '我方' : '对方'}在台`}</div>
           {actionSecondsLeft !== null && !isMyTurn && (
             <div className="duel-turn-countdown" aria-label={`本回合剩余 ${actionSecondsLeft} 秒`}>
               倒计时 <strong>{actionSecondsLeft}</strong> 秒
             </div>
           )}
         </div>
-        <div className="table-watermark" aria-hidden="true"><strong>掼蛋</strong><span>默契配合 · 好牌同享</span></div>
+
         <div className="game-top-actions">
-          <div className="mobile-room-menu">
+          <div className="mobile-room-menu" onKeyDown={e => { if (e.key === 'Escape') setMobileMenuOpen(false); }}
+            onBlur={e => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setMobileMenuOpen(false); }}>
             <button className="mobile-menu-toggle" aria-expanded={mobileMenuOpen} aria-controls="mobile-room-options" onClick={() => setMobileMenuOpen(value => !value)}>☰ <span>更多</span></button>
-            {mobileMenuOpen && <div id="mobile-room-options" className="mobile-menu-options">
+            {mobileMenuOpen && <div id="mobile-room-options" className="mobile-menu-options" onClick={() => setMobileMenuOpen(false)}>
+              <button onClick={handleShareRoom}>{waiting ? '邀请朋友' : '分享观战'}</button>
+              <button onClick={toggleLandscape}>{landscapeMode ? '恢复竖屏' : '切换横屏'}</button>
+              <button onClick={toggleSound}>{soundOn ? '关闭音效' : '开启音效'}</button>
               <button onClick={() => { setSpectatorDialogOpen(true); setMobileMenuOpen(false); }}>观战 {gameState?.spectators.length || 0}</button>
               <button onClick={handleLeaveRoom}>退出房间</button>
               <button onClick={handleLogout}>退出登录</button>
             </div>}
           </div>
-          {!isSpectator && gameState?.phase !== 'round_end' && (
+          {(!waiting || errorMsg) && !isSpectator && gameState?.phase !== 'round_end' && (
             <div className={`game-turn-status${isMyTurn ? ' is-my-turn' : ''}${gameState?.phase === 'return_tribute' ? ' is-tribute' : ''}${errorMsg ? ' has-error' : ''}`}>
               <span className="game-turn-message">{turnMessage}</span>
               {errorMsg && <span className="game-turn-error">{errorMsg}</span>}
@@ -635,7 +660,7 @@ export default function GameRoom() {
           const player = getPlayerForPosition(positionIndex);
           const position = positionIndex === 1 ? 'right' : positionIndex === 2 ? 'top' : 'left';
           return player ? (
-            <div key={position} className={`played-zone played-zone--${position}`}>
+            <div key={position} className={`played-zone played-zone--${position}${gameState?.lastPlay && gameState.lastPlayPlayerIndex === player.seatIndex ? ' is-high-play' : ''}`}>
               <PlayArea action={playerActions[player.id]} position={position} playerName={player.name} />
             </div>
           ) : null;
@@ -660,6 +685,7 @@ export default function GameRoom() {
           {getPlayerForPosition(0) && (
             <PlayerInfoComponent
               player={getPlayerForPosition(0)!}
+              ownCount={isSpectator ? undefined : myCards.length}
               position="bottom"
               secondsLeft={isMyTurn ? null : actionSecondsLeft}
               isCurrent={gameState?.currentPlayerIndex === displaySeatIndex}
@@ -675,7 +701,7 @@ export default function GameRoom() {
             <div className="waiting-seat-setup">
               <p className="waiting-seat-title">开局前排座</p>
               <p className="waiting-seat-help">
-                {isRoomOwner ? '点击一位玩家，再点击目标座位即可交换；开始后座位锁定。' : '等待房主安排座位并开始牌局。'}
+                {isRoomOwner ? '先选玩家，再点目标座位交换。开局后座位锁定。' : '等待房主安排座位并开始牌局。'}
               </p>
               <div className="waiting-seat-grid">
                 {[0, 1, 2, 3].map(seatIndex => {
@@ -723,7 +749,7 @@ export default function GameRoom() {
               ))}
             </div>
           ) : (
-            <div style={{ textAlign: 'center' }}>
+            <div className={gameState?.lastPlay && gameState.lastPlayPlayerIndex === displaySeatIndex ? 'is-high-play' : ''} style={{ textAlign: 'center' }}>
               {/* Desktop keeps the original personal play area.  The phone
                   layout below instead presents the current table play once,
                   in the centre of its dedicated grid cell. */}
@@ -819,7 +845,7 @@ export default function GameRoom() {
               )}
             </div>
           </div>
-          <div className="hand-scroll"><HandCards
+          <div className="hand-scroll" ref={handScroll}><HandCards
             cards={myCards}
             selectedIds={selectedCardIds}
             onToggle={toggleCardSelection}

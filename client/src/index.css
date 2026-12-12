@@ -1100,17 +1100,6 @@ button:disabled { cursor: default; }
   .playing-card.is-selected, .playing-card.is-selected:hover { transform: translateY(-6px); }
 }
 
-.login-page { min-height: 100dvh; height: auto !important; padding: 16px; }
-.login-card { max-width: 100%; }
-.lobby-page { height: 100dvh !important; overflow: auto; }
-.lobby-page [style*="position: fixed"] { padding: 12px; }
-.lobby-page [style*="position: fixed"] > div { max-width: 100%; }
-@media (max-width: 600px) {
-  .login-card { padding: 24px !important; }
-  .lobby-page > header { padding: 14px !important; gap: 8px; flex-wrap: wrap; }
-  .lobby-page > div { padding: 12px !important; flex-wrap: wrap; }
-  .lobby-page button { min-height: 44px; }
-}
 @container table-viewport (max-width: 600px) and (max-height: 650px) and (orientation: portrait) {
   .self-player-seat { top: 55%; bottom: auto; }
   .self-player-seat .player-info > div, .self-player-seat .player-info > span:last-child { display: none; }

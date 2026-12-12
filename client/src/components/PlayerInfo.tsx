@@ -8,6 +8,7 @@ interface Props {
   position: 'top' | 'left' | 'right' | 'bottom';
   isCurrent: boolean;
   isMe: boolean;
+  ownCount?: number;
   isPartner: boolean;
   secondsLeft?: number | null;
 }
@@ -18,7 +19,8 @@ const TEAM_COLORS = {
   opponent: '#e74c3c',
 };
 
-export default function PlayerInfoComponent({ player, position, isCurrent, isMe, isPartner }: Props) {
+export default function PlayerInfoComponent({ player, position, isCurrent, isMe, isPartner, ownCount }: Props) {
+  const count = ownCount ?? player.cardCount;
   const reported = player.reportedCardCount !== undefined && player.cardCount > 0;
   const bgColor = isMe ? TEAM_COLORS.mine : isPartner ? TEAM_COLORS.partner : TEAM_COLORS.opponent;
   const reportCount = player.reportedCardCount;
@@ -40,7 +42,7 @@ export default function PlayerInfoComponent({ player, position, isCurrent, isMe,
     && announcement.count === reportCount;
 
   return (
-    <div className={`player-info${isCurrent ? ' is-current' : ''}${reported ? ' has-card-report' : ''}`} style={{
+    <div className={`player-info player-info--${position}${isCurrent ? ' is-current' : ''}${reported ? ' has-card-report' : ''}`} style={{
       display: 'flex',
       flexDirection: 'column',
       alignItems: 'center',
@@ -104,13 +106,13 @@ export default function PlayerInfoComponent({ player, position, isCurrent, isMe,
         )}
       </div>
       <span style={{ fontSize: 13, fontWeight: 600, textAlign: 'center' }}>
-        {player.name} {isMe ? '(我)' : ''}
+        {player.name}
       </span>
       {reported && <strong className={`card-report-badge${player.cardCount <= 2 ? ' is-urgent' : ''}`}>
         {player.cardCount === 1 ? '报单' : player.cardCount === 2 ? '报双' : '已报牌'} · 剩 {player.cardCount} 张
       </strong>}
       <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)' }}>
-        Lv.{player.level} | {player.cardCount === 0 ? '已出完' : player.reportedCardCount !== undefined ? `剩余${player.cardCount}张` : '未报牌'}
+        {count === 0 ? '已出完' : count > 0 && (isMe || reported) ? `剩余 ${count} 张` : `Lv.${player.level} · 未报牌`}
       </span>
       {warningLevel && (
         <aside className={`card-count-badge card-count-badge--${warningLevel}`} aria-label={`剩余${player.cardCount}张牌`}>
