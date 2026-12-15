@@ -4,6 +4,7 @@ import {
   isWildCard, validWildSubstitutions,
 } from './patterns';
 import { canBeat, isBombPattern } from './compare';
+import { pairBelief } from './pairBelief';
 import { provenHeadsUpPlay } from './headsUp';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
 import type { AiDecisionContext, AiStrategyPlan } from './llmAi';
@@ -1153,6 +1154,67 @@ function canContestWithReadyExit(
     && !reliablyBetterSimulation(analysis.passSimulation, analysis.candidates[analysisKey(play)]?.simulation);
 }
 
+// Compare concrete remaining hands before spending a control card. A one-turn
+// estimate describes a real exit, not a guarantee of keeping the lead.
+function planControlSpend(
+  proposed: CardPattern, candidates: CardPattern[], hand: Card[], free: boolean,
+  level: number, context: AiDecisionContext, analysis: DecisionAnalysis,
+): CardPattern | undefined {
+  const entry = (play: CardPattern) => analysis.candidates[analysisKey(play)];
+  const before = entry(proposed);
+  if (!before?.remainingTurns.exact || before.remainingTurns.turns <= 1
+    || before.endgameRoute?.controlProven) return;
+  const opponents = context.players.filter(p => p.relation === 'opponent' && p.finishRank === null);
+  const viable = (play: CardPattern) => {
+    const after = entry(play);
+    return after?.remainingTurns.exact && !materiallyBetterSimulation(proposed, play, analysis)
+      && (!before.replyFinishRisk || after.replyFinishRisk?.samples === before.replyFinishRisk.samples)
+      && (after.replyFinishRisk?.rate ?? 0) <= (before.replyFinishRisk?.rate ?? 0);
+  };
+
+  if (!free) {
+    // Keep a joker pair as wings when a bomb leaves an immediate exit.
+    if (proposed.type !== PatternType.Pair || !proposed.cards.every(isJoker)
+      || !opponents.some(p => p.seatIndex === context.lastPlayPlayerIndex)
+      || hand.filter(isJoker).length === 4) return;
+    return candidates.filter(p => isBombPattern(p) && entry(p)?.remainingTurns.turns === 1 && viable(p))
+      .sort((a, b) => canBeat(a, b, level) ? 1 : canBeat(b, a, level) ? -1 : 0)[0];
+  }
+
+  if (before.remainingTurns.turns < 3) return;
+  const partner = context.players.find(p => p.relation === 'partner' && p.finishRank === null);
+  const next = opponents.find(p => p.seatIndex === (context.selfSeatIndex + 1) % 4);
+  const canFeed = partner?.cardCount === 2 && next?.cardCount === 1
+    && opponents.every(p => p.cardCount !== 2);
+  const reserve = isBombPattern(proposed)
+    && opponents.some(p => p.cardCount <= 5) && opponents.every(p => p.cardCount >= 3)
+    && partner && partner.cardCount > 2;
+  if (!canFeed && !reserve) return;
+  const bombs = candidates.filter(isBombPattern);
+  if (!bombs.length) return;
+  const intact = (play: CardPattern) => !isBombPattern(play) && controlResourceCost(play, hand, level) === 0
+    && viable(play) && (!isBombPattern(proposed) || play.cards.every(card => !proposed.cards.some(c => c.id === card.id)));
+  if (canFeed && proposed.type !== PatternType.Pair) {
+    const knowledge = buildPublicKnowledge(hand, context);
+    const belief = knowledge && pairBelief(knowledge, partner.seatIndex, level);
+    if (!belief) return;
+    // The intervening seat cannot cover a pair. Allow one extra turn only
+    // when the pair is natural and we retain a bomb to regain control.
+    return candidates.filter(play => {
+      if (play.type !== PatternType.Pair || hand.filter(c => c.rank === play.rank).length !== 2
+        || !intact(play)) return false;
+      const extra = entry(play).remainingTurns.turns - before.remainingTurns.turns;
+      const chance = belief.beats(play.rank);
+      return chance > 0 && (extra <= 0 || (extra === 1 && chance >= 0.05))
+        && bombs.some(b => b.cards.every(c => !play.cards.some(x => x.id === c.id)));
+    }).sort((a, b) => a.rank - b.rank)[0];
+  }
+  if (reserve) {
+    return candidates.find(play => play.length >= 2 && entry(play)?.remainingTurns.turns <= before.remainingTurns.turns
+      && !opponents.some(p => p.cardCount === play.length) && intact(play));
+  }
+}
+
 /** Enforced for both LLM replies and local fallback; explanations alone cannot
  * authorize overtaking the partner or spending a stronger equivalent group. */
 export function enforceTeamStrategy(
@@ -1214,6 +1276,11 @@ export function enforceTeamStrategy(
     if (replacement && !materiallyBetterSimulation(proposed, replacement, analysis)) {
       proposed = changed(proposed, replacement, 'opening_resource')!;
     }
+  }
+  if (analysis && context) {
+    const alternative = planControlSpend(proposed, candidates, hand, free, level, context, analysis);
+    if (alternative) return changed(proposed, alternative, !free ? 'ready_exit'
+      : context.players.some(p => p.relation === 'partner' && p.cardCount === 2) ? 'team_lead' : 'control_spend');
   }
   // Compare residual partitions before spending a bomb on a calm free lead,
   // including midgame. Ordinary high groups keep the narrower opening rule.

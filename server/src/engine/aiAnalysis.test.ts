@@ -1882,3 +1882,58 @@ test('two-card pair exit risk is independent of a repeated random draw', async (
     assert.equal(result.candidates[analysisKey(pair)].replyFinishRisk?.rate, pair.rank === Rank.Five ? 4 / 9 : 0);
   }
 });
+
+// Public counts and unseen cards from the December endgames. The decision
+// gets the actor's cards and context only, never the hidden allocation.
+function residualDeal(ownIds: number[], others: Rank[][]) {
+  const deck = createDeck();
+  const own = ownIds.map(id => deck[id]);
+  const unused = deck.filter(card => !own.includes(card));
+  const hands = [own, ...others.map(ranks => ranks.map(rank => {
+    const index = unused.findIndex(c => c.rank === rank);
+    assert.ok(index >= 0);
+    return unused.splice(index, 1)[0];
+  }))];
+  return { hand: own, ctx: contextFor(hands) };
+}
+
+test('reserve a second bomb when a pair leaves an equally short route', async () => {
+  const { hand, ctx } = residualDeal([25,104,87,32,99,17,69,28,82,41],
+    [[14,14,14,9,9], [15,11,9,9,9,8], [16,16,14,13,10,10,5]]);
+  const play = await findSmartPlay(hand, null, true, Rank.Ace, ctx, undefined, undefined, undefined, { useModel: false });
+  assert.equal(play?.type, PatternType.Pair);
+  assert.equal(play.rank, Rank.Eight);
+});
+
+test('feed an intact low pair past a singleton, without assuming the partner holds a pair', async () => {
+  const { hand, ctx } = residualDeal([58,84,30,97,37,91,63,102,48,32,86,45,18,44,67],
+    [[11], [8,8], [13,3,3,3,3]]);
+  const all = generateLegalPlays(hand, 6);
+  const bomb = all.find(p => p.type === PatternType.Bomb4 && p.rank === 6)!;
+  const group = all.find(p => p.type === PatternType.TriplePair && p.rank === 8 && p.cards.some(c => c.rank === 7))!;
+  const pair = all.find(p => p.type === PatternType.Pair && p.rank === 7)!;
+  const choices = [bomb, group, pair];
+  const analysis = await analyzeDecision(hand, all, choices, null, 6, undefined, findBestPlay);
+  const decide = (proposal: CardPattern) => enforceTeamStrategy(proposal, choices, hand, null, true, 6, ctx, analysis);
+  assert.equal(decide(bomb), pair);
+  assert.equal(decide(group), pair);
+  // Without complete public history we cannot estimate an accepting pair.
+  ctx.actionHistory = undefined;
+  assert.notEqual(decide(bomb), pair);
+});
+
+test('a suggested joker pair must not strand two triples when a bomb leaves a full house', async () => {
+  const { hand, ctx } = residualDeal([53,107,25,64,103,49,89,102,48],
+    [[15], [15,7,6,5], [14,13,13,8,8,8,7,7,7,6,6,6,6,5,4,4,4,4,4,3,3,3,2]]);
+  ctx.lastPlayPlayerIndex = 3;
+  const last = generateLegalPlays(createDeck().filter(c => c.rank === 10).slice(0, 2), 14)
+    .find(p => p.type === PatternType.Pair)!;
+  const all = generateLegalPlays(hand, 14);
+  const jokers = all.find(p => p.type === PatternType.Pair && p.rank === Rank.BigJoker)!;
+  const choices = [jokers, ...all.filter(p => p.type === PatternType.Bomb4)];
+  const analysis = await analyzeDecision(hand, all, choices, last, 14, undefined, findBestPlay);
+  const play = enforceTeamStrategy(jokers, choices, hand, last, false, 14, ctx, analysis);
+  assert.equal(play?.type, PatternType.Bomb4);
+  const rest = hand.filter(c => !play.cards.includes(c));
+  assert.ok(generateLegalPlays(rest, 14).some(p => p.type === PatternType.TriplePair && p.length === rest.length));
+});
