@@ -468,6 +468,8 @@ export interface PublicControlEvidence {
   unbeatable: boolean;
   /** Conservative: cards are pooled across opponents, so true is possibility, not ownership proof. */
   bombPossible: boolean;
+  /** Feasible counter declarations in the pooled cards, not a probability. */
+  counterBombCount: number;
   ordinaryResponsePossible: boolean;
   equalShapePossible: boolean;
 }
@@ -529,7 +531,9 @@ export function publicControlEvidence(
       }
     }
   }
-  const bombPossible = possibleBombs.some(candidate => candidate.length <= maxReplyCards && canBeat(candidate, play, level));
+  const counterBombCount = possibleBombs.filter(candidate =>
+    candidate.length <= maxReplyCards && canBeat(candidate, play, level)).length;
+  const bombPossible = counterBombCount > 0;
   let ordinaryResponse = false;
   if (play.type === PatternType.Single) {
     ordinaryResponse = knowledge.unseen.some(card =>
@@ -558,7 +562,7 @@ export function publicControlEvidence(
   const ordinaryResponsePossible = ordinaryResponse && play.length <= maxReplyCards;
   const equalShapePossible = play.length <= maxReplyCards && (play.type === PatternType.Single
     ? (counts.get(play.rank) || 0) > 0 : play.type === PatternType.Pair && canMake(play.rank, 2));
-  const evidence = { unbeatable: !ordinaryResponsePossible && !bombPossible, bombPossible, ordinaryResponsePossible, equalShapePossible };
+  const evidence = { unbeatable: !ordinaryResponsePossible && !bombPossible, bombPossible, counterBombCount, ordinaryResponsePossible, equalShapePossible };
   contextCache.set(cacheKey, evidence);
   return evidence;
 }

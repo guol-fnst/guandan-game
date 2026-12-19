@@ -1937,3 +1937,83 @@ test('a suggested joker pair must not strand two triples when a bomb leaves a fu
   const rest = hand.filter(c => !play.cards.includes(c));
   assert.ok(generateLegalPlays(rest, 14).some(p => p.type === PatternType.TriplePair && p.length === rest.length));
 });
+
+test('close the feed with five sixes when four can be overbombed, but leave a responding partner room', async () => {
+  const deck = createDeck();
+  const hands = [[87,32,85,4,84,30,43,97], [49,65,63,76,102,48,34,47,7,6],
+    [103,62,75,88], [10,36]].map(ids => ids.map(i => deck[i]));
+  const hand = hands[0], ctx = contextFor(hands);
+  ctx.lastPlayPlayerIndex = 1;
+  ctx.passCount = 2;
+  const last = generateLegalPlays([deck[53]], 12)[0];
+  const all = generateLegalPlays(hand, 12);
+  const four = all.find(p => p.type === PatternType.Bomb4)!;
+  const five = all.find(p => p.type === PatternType.Bomb5)!;
+  const analysis = await analyzeDecision(hand, all, [four, five], last, 12, undefined, findBestPlay);
+  const decide = (proposal: CardPattern | null) =>
+    finalizeAiDecision(proposal, [four, five], hand, last, false, 12, ctx, analysis, null);
+  assert.equal(decide(null), five);
+  assert.equal(decide(four), five);
+  assert.equal(decide(five), five);
+  ctx.passCount = 0;
+  ctx.lastPlayPlayerIndex = 3;
+  // Reverse the opponents so the same long hand led before our turn.
+  ctx.players[3].cardCount = 10;
+  ctx.players[1].cardCount = 2;
+  ctx.actionHistory = ctx.actionHistory!.map(a => ({ ...a, seatIndex: (4 - a.seatIndex) % 4 }));
+  assert.equal(decide(null), null);
+});
+
+test('feed interception conserves a small bomb when no additional counter can be excluded', async () => {
+  const { hand, ctx } = residualDeal([87,32,85,4,84,30,43,97], [[3,4,5], [7,8], [10]]);
+  ctx.lastPlayPlayerIndex = 1;
+  ctx.passCount = 2;
+  const last = generateLegalPlays([createDeck()[53]], 12)[0];
+  const all = generateLegalPlays(hand, 12);
+  const four = all.find(p => p.type === PatternType.Bomb4)!;
+  const five = all.find(p => p.type === PatternType.Bomb5)!;
+  const analysis = await analyzeDecision(hand, all, [four, five], last, 12, undefined, findBestPlay);
+  assert.equal(finalizeAiDecision(four, [four, five], hand, last, false, 12, ctx, analysis), four);
+});
+
+test('model joker proposal is compared with the prepared PASS on shared two-trick deals', async t => {
+  const deck = createDeck();
+  const hands = [[106,103,62,75,88], [10,36], [87,32,85,4,84,30,43,97],
+    [53,49,65,63,76,102,48,34,47,7,6]].map(ids => ids.map(i => deck[i]));
+  const ctx = contextFor(hands);
+  ctx.lastPlayPlayerIndex = 3;
+  ctx.teamLevels = [12, 2];
+  ctx.roundNumber = 6;
+  // Restore the last single-card exchanges, rotating the actor to seat 0.
+  const recent = [15, 96, 35, 25, 90];
+  ctx.actionHistory = ctx.actionHistory!.filter(a => !recent.includes(a.pattern!.cards[0].id));
+  for (const [i, id] of recent.entries()) {
+    ctx.actionHistory.push({ seatIndex: (i + 3) % 4, action: 'play', pattern: generateLegalPlays([deck[id]], 12)[0] });
+  }
+  ctx.recentActions = ctx.actionHistory.slice(-12);
+  const last = ctx.actionHistory.at(-1)!.pattern!;
+  const oldKey = process.env.DEEPSEEK_API_KEY;
+  process.env.DEEPSEEK_API_KEY = 'fixture';
+  t.after(() => {
+    if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = oldKey;
+  });
+  const { seededRandom } = await import('./aiEvaluation');
+  t.mock.method(Math, 'random', seededRandom(1));
+  // Test the fixed sample comparison independently of CI scheduling.
+  t.mock.method(performance, 'now', () => 0);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: {
+    content: JSON.stringify({ action_id: 0, decision_check: { goal: 'hold_control',
+      resource_use: 'spend_justified', worst_reply: '大王', why_not_lower_cost: '争取牌权' } }),
+  } }] }));
+  let trace: import('./ai').AiDecisionTrace | undefined;
+  let prepared: CardPattern | null | undefined;
+  const result = await findSmartPlay(hands[0], last, false, 12, ctx,
+    { provider: 'deepseek', model: 'deepseek-flash' }, undefined, value => { trace = value; },
+    { onLocalReady: action => { prepared = action; } });
+  assert.equal(prepared, null);
+  assert.equal(trace?.source, 'primary');
+  assert.ok((trace?.modelForecast?.samples || 0) >= 6);
+  assert.ok(trace?.corrections?.some(c => c.rule === 'model_forecast'));
+  assert.equal(result, null);
+});

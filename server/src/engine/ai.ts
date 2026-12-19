@@ -4,6 +4,7 @@ import {
   isWildCard, validWildSubstitutions,
 } from './patterns';
 import { canBeat, isBombPattern } from './compare';
+import { interceptFeed, preserveJoker } from './feedDefence';
 import { pairBelief } from './pairBelief';
 import { provenHeadsUpPlay } from './headsUp';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
@@ -988,7 +989,7 @@ function blocksReportedSingle(
 // Higher priority rules run before lower ones. Each rule's conditions retain
 // its defence/team exceptions; paired evidence only selects guarded actions.
 export const AI_POLICY_PRIORITY = {
-  finish: 1000, opening_resource: 900, ready_exit: 800, bomb_structure: 790,
+  deny_feed: 780, full_bomb: 780, model_forecast: 45, finish: 1000, opening_resource: 900, ready_exit: 800, bomb_structure: 790,
   reported_defence: 780, partner_cooperation: 770, proven_control: 760,
   endgame_control: 780, economy: 100, control_spend: 100, continuation: 90, urgent_interception: 780, deny_double_win: 780, paired_outcome: 50, team_trick: 45, team_lead: 60, two_tricks: 45, two_trick_position: 45, team_baseline: 45, last_defender: 780,
 } as const;
@@ -1594,6 +1595,22 @@ export function finalizeAiDecision(
   let accepted = recent;
   const complete = () => { onCorrections?.(accepted); return selected; };
 
+  if (context && analysis && last && !free) {
+    const block = interceptFeed(selected, candidates, hand, last, level, context, analysis);
+    if (block) {
+      const prior = selected ? analysis.candidates[analysisKey(selected)]?.simulation : analysis.passSimulation;
+      if (!reliablyBetterSimulation(prior, analysis.candidates[analysisKey(block)]?.simulation)) {
+        const guarded = guard(block);
+        if (guarded && analysisKey(guarded) === analysisKey(block)) {
+          const rule = selected ? 'full_bomb' : 'deny_feed';
+          accepted = [...accepted, { rule, priority: AI_POLICY_PRIORITY[rule],
+            from: policyAction(selected), to: policyAction(block) }, ...recent];
+          selected = guarded;
+        }
+      }
+    }
+  }
+
   // A model PASS still needs to respect public tempo. Merely having rollout
   // samples is not evidence that passing is better than the actual response.
   // Prefer an intact ordinary response with a real group left to lead; spend
@@ -1793,6 +1810,8 @@ export interface AiDecisionTrace {
   corrections?: AiPolicyCorrection[];
   trickSamples?: number;
   twoTrickSamples?: number;
+  modelForecast?: { samples: number; localExit: number; localEnemyExit: number;
+    modelExit: number; modelEnemyExit: number };
   rankBombChanges?: ReturnType<typeof rankBombChanges>;
   remainingTurns?: DecisionAnalysis['handTurns'];
 }
@@ -2155,11 +2174,40 @@ export async function findSmartPlay(
           final = local;
         }
         final = compareTwoTricks(final);
+        // The model may introduce a move outside the pre-request shortlist.
+        // Compare the two executable actions on identical public-information
+        // deals, without delaying the watchdog's prepared local decision.
+        let modelForecast: AiDecisionTrace['modelForecast'];
+        const outcome = (play: CardPattern | null) => play
+          ? analysis.candidates[key(play)]?.simulation : analysis.passSimulation;
+        if (!override && context && key(final) !== key(prepared)
+          && final?.length !== hand.length && !analysis.candidates[key(final)]?.endgameRoute?.controlProven
+          && !corrections.some(c => ['deny_feed', 'full_bomb', 'deny_double_win', 'last_defender'].includes(c.rule))
+          && !reliablyBetterSimulation(outcome(final), outcome(prepared))
+          && context.players.reduce((sum, p) => sum + p.cardCount, 0) <= 32
+          && context.players.some(p => p.relation !== 'self' && p.finishRank === null && p.cardCount <= 5)) {
+          const forecast = await forecastTwoTricks(hand, [prepared, final], isFreePlay ? null : lastPattern,
+            currentLevel, context, findBestPlay, performance.now() + 180);
+          const a = forecast?.[key(prepared)], b = forecast?.[key(final)];
+          if (a && b) {
+            modelForecast = { samples: a.samples, localExit: a.allyExit, localEnemyExit: a.enemyExit,
+              modelExit: b.allyExit, modelEnemyExit: b.enemyExit };
+            const saveJoker = !prepared && final && lastPattern && !isFreePlay
+              && a.allyExit >= b.allyExit && (a.enemyExit < b.enemyExit
+                || (a.enemyExit === b.enemyExit && a.retainedLead >= b.retainedLead))
+              && preserveJoker(final, lastPattern, hand, currentLevel, context, analysis);
+            if (twoTrickGain(b, a) > 0 || saveJoker) {
+              corrections = [...corrections, { rule: 'model_forecast', priority: AI_POLICY_PRIORITY.model_forecast,
+                from: policyAction(final), to: policyAction(prepared) }];
+              final = prepared;
+            }
+          }
+        }
         // Rebuild from the executed action even when a guard changed it or the
         // model omitted a plan. Model prose is never evidence of retained cards.
         const grounded = groundStrategyPlan(hand, allPlays, final, analysis);
         if (grounded) onPlan?.(grounded);
-        onDecision?.({ ...executedEvidence(final), divergence: divergence(final, llmResult), source: model === primary ? 'primary' : 'backup', model: model.model, routes: routeGoals(final), corrections,
+        onDecision?.({ ...executedEvidence(final), modelForecast, divergence: divergence(final, llmResult), source: model === primary ? 'primary' : 'backup', model: model.model, routes: routeGoals(final), corrections,
           trickSamples: analysis.trickForecast?.[key(final)]?.samples,
           corrected: (final ? analysisKey(final) : 'PASS') !== (llmResult ? analysisKey(llmResult) : 'PASS') });
         return final;
