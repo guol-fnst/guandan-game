@@ -2,6 +2,8 @@ import { Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/type
 import { pairBelief, retentionWeight } from './pairBelief';
 import { createDeck, effectiveRank } from './card';
 import { canBeat, isBombPattern } from './compare';
+import { rankRuns } from './patterns';
+import { aceObjective } from './aiStrategy';
 import type { AiDecisionContext, AiRecentAction } from './llmAi';
 
 export const LOCAL_ACTION_LIMIT = 40;
@@ -122,6 +124,8 @@ export interface SampleResult {
   doubleWinRate: number;
   /** Signed expected upgrade reward, -1 to 1. Not a calibrated win probability. */
   meanReward: number;
+  /** Chance of clearing A on this deal, positive for us and negative for them. */
+  aceClearBalance?: number;
 }
 
 export interface DecisionAnalysis {
@@ -490,7 +494,7 @@ function abstractPattern(type: PatternType, rank: Rank, length: number): CardPat
  * the proof applies only to responses by a hand of at most that size. */
 export function publicControlEvidence(
   play: CardPattern, hand: Card[], level: number, context?: AiDecisionContext,
-  maxReplyCards = Infinity, evaluateTripleBody = false,
+  maxReplyCards = Infinity, evaluateGroups = false,
 ): PublicControlEvidence | null {
   if (!context) return null;
   let contextCache = publicControlCache.get(context);
@@ -498,7 +502,7 @@ export function publicControlEvidence(
     contextCache = new Map();
     publicControlCache.set(context, contextCache);
   }
-  const cacheKey = `${level}:${hand.map(card => card.id).sort((a, b) => a - b).join(',')}:${play.type}:${play.rank}:${play.length}:${maxReplyCards}:${evaluateTripleBody}`;
+  const cacheKey = `${level}:${hand.map(card => card.id).sort((a, b) => a - b).join(',')}:${play.type}:${play.rank}:${play.length}:${maxReplyCards}:${evaluateGroups}`;
   if (contextCache.has(cacheKey)) return contextCache.get(cacheKey)!;
   const knowledge = buildPublicKnowledge(hand, context);
   if (!knowledge) {
@@ -517,10 +521,7 @@ export function publicControlEvidence(
   }
   const jokers = (counts.get(Rank.SmallJoker) || 0) + (counts.get(Rank.BigJoker) || 0);
   if (jokers === 4) possibleBombs.push(abstractPattern(PatternType.KingBomb, Rank.BigJoker, 4));
-  const sequenceRanks: Rank[][] = [[Rank.Ace, Rank.Two, Rank.Three, Rank.Four, Rank.Five]];
-  for (let start = Rank.Two; start <= Rank.Ten; start++) {
-    sequenceRanks.push(Array.from({ length: 5 }, (_, index) => (start + index) as Rank));
-  }
+  const sequenceRanks = rankRuns(5);
   for (const suit of [Suit.Spade, Suit.Heart, Suit.Club, Suit.Diamond]) {
     for (const run of sequenceRanks) {
       const missing = run.filter(rank => !knowledge.unseen.some(card =>
@@ -545,7 +546,7 @@ export function publicControlEvidence(
         break;
       }
     }
-  } else if (evaluateTripleBody && (play.type === PatternType.Triple || play.type === PatternType.TriplePair)) {
+  } else if (evaluateGroups && (play.type === PatternType.Triple || play.type === PatternType.TriplePair)) {
     // A stronger three-with-two needs a stronger triple body even if both
     // wings are wild. Ignore wing availability for a conservative bound.
     for (let rank = Rank.Two; rank <= Rank.Ace; rank++) {
@@ -554,9 +555,16 @@ export function publicControlEvidence(
         break;
       }
     }
+  } else if (evaluateGroups && (play.type === PatternType.Straight
+    || play.type === PatternType.ConsecutivePair || play.type === PatternType.Plane)) {
+    const width = play.type === PatternType.Straight ? 5 : play.type === PatternType.ConsecutivePair ? 3 : 2;
+    const copies = play.length / width;
+    // Sequences use natural ranks. Each missing card consumes a different wild,
+    // including when the missing rank is the level itself.
+    ordinaryResponse = rankRuns(width).some(run => run[width - 1] > play.rank
+      && run.reduce((need, rank) => need + Math.max(0,
+        copies - (counts.get(rank) || 0) + (rank === level ? wilds : 0)), 0) <= wilds);
   } else {
-    // Other shapes need
-    // a complete declaration feasibility proof before they can be certified.
     ordinaryResponse = true;
   }
   const ordinaryResponsePossible = ordinaryResponse && play.length <= maxReplyCards;
@@ -1239,7 +1247,9 @@ export async function analyzeDecision(
   }
   if (last) roots.push(null);
   if (!roots.length) return finish();
-  const totals = roots.map(() => ({ samples: 0, weight: 0, winRate: 0, doubleWinRate: 0, meanReward: 0 }));
+  const objective = aceObjective(level, context);
+  const totals = roots.map(() => ({ samples: 0, weight: 0, winRate: 0, doubleWinRate: 0,
+    meanReward: 0, aceClearBalance: 0 }));
   // Cache local-policy decisions by public state and that player's own sampled
   // hand. This cache never contains another player's real hand.
   const policyCache = new Map<string, CardPattern | null>();
@@ -1276,6 +1286,9 @@ export async function analyzeDecision(
         total.winRate += Number(outcome!.win) * weight;
         total.doubleWinRate += Number(outcome!.doubleWin) * weight;
         total.meanReward += outcome!.reward * weight;
+        // The signed upgrade reward reaches -1 only for an opposing double.
+        if (objective === 'clear' && outcome!.doubleWin) total.aceClearBalance += weight;
+        if (objective === 'defend' && outcome!.reward === -1) total.aceClearBalance -= weight;
       }
     });
     analysis.simulation.samples++;
@@ -1291,8 +1304,9 @@ export async function analyzeDecision(
   roots.forEach((root, index) => {
     const total = totals[index];
     if (!total.samples) return;
-    const result = { samples: total.samples, winRate: total.winRate / total.weight,
+    const result: SampleResult = { samples: total.samples, winRate: total.winRate / total.weight,
       doubleWinRate: total.doubleWinRate / total.weight, meanReward: total.meanReward / total.weight };
+    if (objective) result.aceClearBalance = total.aceClearBalance / total.weight;
     if (root) analysis.candidates[analysisKey(root)].simulation = result;
     else analysis.passSimulation = result;
   });

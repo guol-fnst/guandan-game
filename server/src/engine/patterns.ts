@@ -3,6 +3,17 @@ import { effectiveRank, isJoker } from './card';
 
 export { CardPattern, PatternType, Suit, Rank };
 
+export function rankRuns(length: 2 | 3 | 5): Rank[][] {
+  const runs: Rank[][] = [[
+    Rank.Ace,
+    ...Array.from({ length: length - 1 }, (_, index) => (Rank.Two + index) as Rank),
+  ]];
+  for (let start = Rank.Two; start + length - 1 <= Rank.Ace; start++) {
+    runs.push(Array.from({ length }, (_, index) => (start + index) as Rank));
+  }
+  return runs;
+}
+
 export function isSingle(cards: Card[]): boolean {
   return cards.length === 1;
 }

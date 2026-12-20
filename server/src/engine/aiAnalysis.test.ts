@@ -1,10 +1,11 @@
 import { provenHeadsUpPlay } from './headsUp';
+import { canBeat } from './compare';
 import { strategyBrief, STRATEGY_GUIDE } from './aiStrategy';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/types';
 import { createDeck } from './card';
-import { openingPlanChoices, compressCandidatesForModel } from './ai';
+import { openingPlanChoices, compressCandidatesForModel, guaranteedTeamFinish, reliablyBetterSimulation } from './ai';
 import { findBestPlay, generateLegalPlays, findSmartPlay, enforceTeamStrategy, finalizeAiDecision, limitModelCandidates, removeWastefulWildRealizations, groundStrategyPlan, pruneOpeningWildLeads } from './ai';
 import type { DecisionAnalysis } from './aiAnalysis';
 import {
@@ -1655,7 +1656,11 @@ test('equal-turn team leads send a partner out but respect an intervening finish
     ctx.players[3].finishRank = 1;
     ctx.publicTransfers = [...next.map(card => ({card, fromSeat: 0, toSeat: 1})),
       {card: take(16)[0], fromSeat: 0, toSeat: 2}];
-    const analysis = await analyzeDecision(hand, leads, leads, null, 3, ctx, findBestPlay);
+    // All other cards are public here. Complete the sole possible deal even
+    // if a concurrent test delays the event loop beyond the live turn budget.
+    const analysis = await analyzeDecision(hand, leads, leads, null, 3, ctx, findBestPlay, { budgetMs: Infinity });
+    assert.equal(analysis.simulation.status, 'all_deals_policy_rollout');
+    assert.equal(analysis.simulation.samples, 1);
     analysis.teamLeadForecast = forecastTrick(hand, leads, null, 3, ctx, generateLegalPlays, Infinity, Math.random, true);
     const result = finalizeAiDecision(exposed ? low : triple, leads, hand, null, true, 3, ctx, analysis);
     if (exposed) assert.notEqual(result?.type, PatternType.Single, 'next opponent goes out before partner');
@@ -2016,4 +2021,170 @@ test('model joker proposal is compared with the prepared PASS on shared two-tric
   assert.ok((trace?.modelForecast?.samples || 0) >= 6);
   assert.ok(trace?.corrections?.some(c => c.rule === 'model_forecast'));
   assert.equal(result, null);
+});
+
+test('after losing first place, declare the wild as a jack to lock second on every possible deal', async () => {
+  // Round 12, action 76, rotated so the acting player is seat 0.
+  const deck = createDeck();
+  const hands = [[79, 9, 31], [], [104, 88, 34, 101, 94, 93], [96, 95]].map(ids => ids.map(i => deck[i]));
+  const ctx = contextFor(hands);
+  ctx.players[1].finishRank = 1;
+  ctx.teamLevels = [11, 14];
+  ctx.leadingTeam = 1;
+  const hand = hands[0];
+  const play = await findSmartPlay(hand, null, true, Rank.Ace, ctx, undefined, undefined, trace => {
+    assert.deepEqual(trace.routes, ['guaranteed_team_finish']);
+  }, { useModel: false });
+  assert.ok(play);
+  assert.equal(play.type, PatternType.Pair);
+  assert.equal(play.rank, Rank.Jack);
+  assert.equal(play.substitutions?.[0].id, 79);
+  const deals = enumerateHiddenHands(hand, ctx, buildPublicKnowledge(hand, ctx)!)!;
+  assert.equal(deals.length, 28);
+  for (const hands of deals) {
+    for (const cards of hands.slice(1)) {
+      assert.equal(generateLegalPlays(cards, Rank.Ace).some(p => canBeat(p, play, Rank.Ace)), false);
+    }
+  }
+});
+
+test('keep two winning pairs intact instead of feeding a speculative single after the enemy finishes', async () => {
+  const { hand, ctx } = residualDeal([3, 16, 5, 18], [[11, 12], [10, 9], []]);
+  ctx.players[3].finishRank = 1;
+  const first = await findSmartPlay(hand, null, true, Rank.Ace, ctx, undefined, undefined, undefined, { useModel: false });
+  assert.equal(first?.type, PatternType.Pair);
+  const rest = hand.filter(c => !first.cards.includes(c));
+  assert.ok(generateLegalPlays(rest, Rank.Ace).some(p => p.type === PatternType.Pair));
+});
+
+test('a control chain must beat the current trick first and may catch wind only on a closing pass', () => {
+  const { hand, ctx } = residualDeal([0, 11, 52], [[7, 8], [], [5, 6]]);
+  ctx.players[2].finishRank = 1;
+  const all = generateLegalPlays(hand, Rank.Ace);
+  const last = generateLegalPlays([createDeck()[12]], Rank.Ace)[0];
+  const plan = (state = ctx) => guaranteedTeamFinish(hand, last, Rank.Ace, state, all);
+  ctx.lastPlayPlayerIndex = 3;
+  assert.equal(plan()?.rank, Rank.SmallJoker);
+  ctx.lastPlayPlayerIndex = 2;
+  ctx.passCount = 1;
+  assert.equal(plan()?.rank, Rank.SmallJoker);
+  const { ctx: closing } = residualDeal([0, 11, 52], [[], [], [5, 6]]);
+  closing.players[1].finishRank = 1;
+  closing.players[2].finishRank = 2;
+  closing.lastPlayPlayerIndex = 2;
+  closing.passCount = 1;
+  assert.equal(plan(closing), null);
+  closing.actionHistory = closing.actionHistory!.slice(1);
+  assert.equal(plan(closing), undefined);
+});
+
+test('avoid taking an active partner’s lead for a chain, but secure second with an immediate exit', () => {
+  const { hand, ctx } = residualDeal([0, 11, 52], [[7, 8], [5, 6], []]);
+  ctx.players[3].finishRank = 1;
+  ctx.lastPlayPlayerIndex = 2;
+  const last = generateLegalPlays([createDeck()[12]], Rank.Ace)[0];
+  assert.equal(guaranteedTeamFinish(hand, last, Rank.Ace, ctx, generateLegalPlays(hand, Rank.Ace)), undefined);
+  const { hand: single, ctx: end } = residualDeal([52], [[7, 8], [5, 6], []]);
+  end.players[3].finishRank = 1;
+  end.lastPlayPlayerIndex = 2;
+  assert.equal(guaranteedTeamFinish(single, last, Rank.Ace, end, generateLegalPlays(single, Rank.Ace))?.rank,
+    Rank.SmallJoker);
+});
+
+test('replay long control chains to the last card, even when breaking bombs is the only safe route', () => {
+  const deck = createDeck();
+  const check = (ids: number[][], level: number, leader: number, last: CardPattern | null) => {
+    const hands = ids.map(row => row.map(id => deck[id]));
+    const ctx = contextFor(hands);
+    ctx.players[leader].finishRank = 1;
+    ctx.lastPlayPlayerIndex = last ? leader : -1;
+    const replies = hands.slice(1).flatMap(cards => generateLegalPlays(cards, level));
+    const route: PatternType[] = [];
+    while (hands[0].length) {
+      const play = guaranteedTeamFinish(hands[0], last, level, ctx, generateLegalPlays(hands[0], level));
+      assert.ok(play && canBeat(play, last, level));
+      route.push(play.type);
+      hands[0] = hands[0].filter(c => !play.cards.includes(c));
+      if (hands[0].length) assert.equal(replies.some(p => canBeat(p, play, level)), false);
+      ctx.players[0].cardCount = hands[0].length;
+      ctx.actionHistory!.push({ seatIndex: 0, action: 'play', pattern: play });
+      for (const seatIndex of [1, 2, 3]) {
+        if (hands[seatIndex].length) ctx.actionHistory!.push({ seatIndex, action: 'pass' });
+      }
+      ctx.lastPlayPlayerIndex = -1;
+      last = null;
+    }
+    return route;
+  };
+  // With partner first at A, leave 334455 intact by attaching two fours to 999.
+  assert.deepEqual(check([[22,20,33,46,29,96,2,56,15,28,27,40], [106,1,14,94], [], [17,30,97]],
+    Rank.Ace, 2, null), [PatternType.TriplePair, PatternType.ConsecutivePair, PatternType.Single]);
+  // A 15-card hand can beat the big joker and secure second in four plays.
+  const joker = generateLegalPlays([deck[107]], Rank.Five)[0];
+  const route = check([[83,42,90,76,62,33,32,55,1,27,94,26,80,39,93],
+    [53,66,24,37,104,77,75,34,74,87,71,17,97,56,15], [96], []], Rank.Five, 3, joker);
+  assert.equal(route[0], PatternType.Bomb4);
+  assert.equal(route.length, 4);
+});
+
+test('no lock with a reused wildcard, a possible bomb, or a stronger pair in an active partner hand', () => {
+  const check = (ids: number[], right: Rank[], ally: Rank[]) => {
+    const { hand, ctx } = residualDeal(ids, [right, ally, []]);
+    ctx.players[3].finishRank = 1;
+    assert.equal(guaranteedTeamFinish(hand, null, Rank.Ace, ctx, generateLegalPlays(hand, Rank.Ace)), undefined);
+  };
+  check([79, 9, 31, 1], [13, 10], [10, 5]);
+  check([79, 9, 31], [13], [10, 10, 10, 10]);
+  check([3, 16, 5, 18], [12], [6, 6, 9, 9]);
+});
+
+test('count each unseen wild once when checking higher runs, including A-low runs', () => {
+  const check = (ids: number[], type: PatternType, unseen: number[], safe: boolean) => {
+    const deck = createDeck();
+    const hand = ids.map(i => deck[i]);
+    const ctx = contextFor([hand, unseen.map(i => deck[i]), [], []]);
+    const lead = generateLegalPlays(hand, Rank.Ace).find(p => p.type === type)!;
+    assert.ok(lead);
+    assert.equal(publicControlEvidence(lead, hand, Rank.Ace, ctx, unseen.length, true)?.unbeatable, safe);
+  };
+  // A2345 can be topped by 23456 with one wild, but not if it has two holes.
+  check([12, 0, 1, 2, 16], PatternType.Straight, [13, 27, 41, 3, 25], false);
+  check([12, 0, 1, 2, 16], PatternType.Straight, [13, 27, 41, 11, 25], true);
+  check([12, 38, 0, 13, 1, 14], PatternType.ConsecutivePair, [26, 39, 27, 40, 2, 25], false);
+  check([12, 38, 51, 0, 13, 26], PatternType.Plane, [39, 54, 67, 1, 14, 25], false);
+});
+
+test('only a double by the team on lead at A counts as a match win or loss in paired rollouts', async () => {
+  const sample = async (defend: boolean, leading: 0 | 1, level: Rank) => {
+    const { hand, ctx } = defend
+      ? residualDeal([0, 1], [[], [4], [5]])
+      : residualDeal([0], [[5], [], [4]]);
+    ctx.players[defend ? 1 : 2].finishRank = 1;
+    ctx.teamLevels = [14, 14];
+    ctx.leadingTeam = leading;
+    const plays = generateLegalPlays(hand, level);
+    const analysis = await analyzeDecision(hand, plays, [plays[0]], null, level, ctx,
+      (cards, trick, _free, current, state) => state.selfSeatIndex === 2 ? null
+        : generateLegalPlays(cards, current).find(p => canBeat(p, trick, current)) || null);
+    return analysis.candidates[analysisKey(plays[0])].simulation!;
+  };
+  const win = await sample(false, 0, Rank.Ace);
+  assert.equal(win.meanReward, 1);
+  assert.equal(win.aceClearBalance, 1);
+  const loss = await sample(true, 1, Rank.Ace);
+  assert.equal(loss.meanReward, -1);
+  assert.equal(loss.aceClearBalance, -1);
+  assert.equal((await sample(true, 0, Rank.Ace)).aceClearBalance, undefined);
+  assert.equal((await sample(false, 1, Rank.Ace)).aceClearBalance, undefined);
+  assert.equal((await sample(false, 0, Rank.King)).aceClearBalance, undefined);
+});
+
+test('equal upgrade forecasts favor clearing A or stopping a clear, with the paired sample guard intact', () => {
+  const win = { samples: 16, winRate: 1, doubleWinRate: 0, meanReward: 2 / 3, aceClearBalance: 0 };
+  const loss = { ...win, winRate: 0, meanReward: -2 / 3 };
+  const attack = { ...win, doubleWinRate: 0.5, aceClearBalance: 0.5 };
+  assert.equal(reliablyBetterSimulation(attack, win), true);
+  assert.equal(reliablyBetterSimulation(loss, { ...loss, aceClearBalance: -0.5 }), true);
+  assert.equal(reliablyBetterSimulation({ ...attack, samples: 7 }, { ...win, samples: 7 }), false);
+  assert.equal(reliablyBetterSimulation({ ...attack, samples: 17 }, win), false);
 });

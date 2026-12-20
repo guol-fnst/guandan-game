@@ -1,6 +1,14 @@
 import { Card, Rank, Suit } from '../../../shared/types';
 import type { AiDecisionContext } from './llmAi';
 
+/** Only the team currently on lead at A can end the match by taking both
+ * first places. Even when both teams are at A, the other side must regain lead. */
+export function aceObjective(level: number, context?: AiDecisionContext): 'clear' | 'defend' | undefined {
+  if (!context || level !== Rank.Ace || context.teamLevels[context.leadingTeam] !== Rank.Ace) return;
+  if (context.players.some(p => p.finishRank !== null && p.seatIndex % 2 !== context.leadingTeam)) return;
+  return context.selfSeatIndex % 2 === context.leadingTeam ? 'clear' : 'defend';
+}
+
 /** Synthesized guidance, not a learned policy or a reproduction of paper results.
  * Sources and qualifications: docs/ai-strategy-research.md.
  * Stable checklist shared by every decision; no additional model requests. */
@@ -14,6 +22,7 @@ P0 直接合法走完；P1 阻止对手本轮走完或获得危险接风；P2 �
 5. 核对所选动作余下的控制和手数。抽样与未来牌权有不确定性；说明最危险应手及放弃低成本选项的原因。`;
 
 export function strategyBrief(hand: Card[], level: number, context?: AiDecisionContext) {
+  const objective = aceObjective(level, context);
   const naturalLevel = hand.filter(c => c.rank === level && c.suit !== Suit.Heart).length;
   const opponents = context?.players.filter(p => p.relation === 'opponent' && p.finishRank === null) || [];
   const publicPlays = (context?.actionHistory || context?.recentActions || [])
@@ -22,6 +31,9 @@ export function strategyBrief(hand: Card[], level: number, context?: AiDecisionC
     && (context?.players.every(player => player.finishRank === null && player.cardCount >= 20) ?? true);
   return {
     framework_version: 'whole-hand-v2',
+    ...(objective && { ace_objective: objective === 'clear'
+      ? '我方在台打 A，争取双上通关。已拿头游时优先确保二游。'
+      : '对方在台打 A，阻止对方双上通关。对方已拿头游时优先保住我方二游。' }),
     priority_order: ['direct_finish', 'block_immediate_finish_or_catch_wind',
       'partner_progress', 'own_recapture_route', 'organize_and_preserve_control'],
     mandatory_comparison: ['selected_action', 'lower_resource_action', 'PASS_if_legal',

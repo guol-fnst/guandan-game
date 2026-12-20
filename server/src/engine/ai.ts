@@ -1,12 +1,13 @@
 import { AiModelSelection, Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/types';
 import { effectiveRank, isJoker } from './card';
 import {
-  isWildCard, validWildSubstitutions,
+  isWildCard, rankRuns, validWildSubstitutions,
 } from './patterns';
 import { canBeat, isBombPattern } from './compare';
 import { interceptFeed, preserveJoker } from './feedDefence';
 import { pairBelief } from './pairBelief';
 import { provenHeadsUpPlay } from './headsUp';
+import { guaranteedTeamFinish } from './finishPlan';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
 import type { AiDecisionContext, AiStrategyPlan } from './llmAi';
 import { analyzeDecision, analyzeEndgameRoutes, analysisKey, buildPublicKnowledge, buildTeamPlan, buildTeamRoutes, createTurnEstimator, forecastTrick, forecastTwoTricks, twoTrickGain, decisionTempo, enforceReportedNextPlayerMaximum, passPosition, publicControlEvidence, rankBombChanges, resourceCost, tailControlCost } from './aiAnalysis';
@@ -14,6 +15,7 @@ import { improvesTrickRoute, LOCAL_ACTION_LIMIT } from './aiAnalysis';
 import type { DecisionAnalysis, SampleResult, TeamPlan, PublicKnowledge } from './aiAnalysis';
 
 export { enforceReportedNextPlayerMaximum, passPosition } from './aiAnalysis';
+export { guaranteedTeamFinish };
 
 function getRankCounts(hand: Card[]): Map<number, Card[]> {
   const map = new Map<number, Card[]>();
@@ -46,17 +48,6 @@ function combinations<T>(items: T[], size: number): T[][] {
   };
   visit(0, []);
   return result;
-}
-
-function rankRuns(length: 2 | 3 | 5): Rank[][] {
-  const runs: Rank[][] = [[
-    Rank.Ace,
-    ...Array.from({ length: length - 1 }, (_, index) => (Rank.Two + index) as Rank),
-  ]];
-  for (let start = Rank.Two; start + length - 1 <= Rank.Ace; start++) {
-    runs.push(Array.from({ length }, (_, index) => (start + index) as Rank));
-  }
-  return runs;
 }
 
 interface TargetGroup {
@@ -824,30 +815,6 @@ function retainNextPlayerReportMaximum(
   return [...selected.slice(0, -1), strongest];
 }
 
-// Once our partner has finished, taking the next available place gives the
-// team its best remaining score. A public lock followed by a whole-hand exit guarantees it.
-export function guaranteedTeamFinish(
-  hand: Card[], last: CardPattern | null, level: number, context: AiDecisionContext | undefined,
-  all: CardPattern[],
-): CardPattern | null | undefined {
-  if (!context || context.players.find(p => p.relation === 'partner')?.finishRank == null) return;
-  const whole = all.filter(p => p.length === hand.length);
-  const finish = whole.find(p => canBeat(p, last, level));
-  if (finish) return finish;
-  if (whole.length && last && context.lastPlayPlayerIndex === context.partnerSeatIndex
-    && passPosition(context).closesTrick) return null;
-  const opponents = context.players.filter(p => p.relation === 'opponent');
-  const maxReply = Math.max(...opponents.map(p => p.cardCount));
-  const lengths = new Set(all.map(p => p.length));
-  for (const play of all) {
-    if (!lengths.has(hand.length - play.length) || !canBeat(play, last, level)) continue;
-    const used = new Set(play.cards.map(c => c.id));
-    if (!all.some(p => p.length === hand.length - used.size && p.cards.every(c => !used.has(c.id)))) continue;
-    const evidence = publicControlEvidence(play, hand, level, context, maxReply);
-    if (evidence && (evidence.unbeatable || (isBombPattern(play) && !evidence.bombPossible))) return play;
-  }
-}
-
 export function findBestPlay(
   hand: Card[],
   lastPattern: CardPattern | null,
@@ -962,14 +929,19 @@ function materiallyBetterSimulation(
   return reliablyBetterSimulation(result, other);
 }
 
+// Give a match-ending double one extra full-round reward. Keep the underlying
+// upgrade statistics comparable with ordinary deals and the evaluation harness.
+function simulationValue(result: SampleResult): number {
+  return result.meanReward + (result.aceClearBalance ?? 0);
+}
+
 export function reliablyBetterSimulation(
   result: SampleResult | undefined, baseline: SampleResult | undefined,
 ): boolean {
   if (!result || !baseline || result.samples !== baseline.samples || result.samples < 8) return false;
-  // Rewards lie in [-1, 1]. Without paired variance samples, use a shrinking
-  // conservative margin rather than trusting the largest small-sample mean.
+  // Require a material gain on the same deals, even on match point.
   const requiredMargin = Math.max(0.18, 0.8 / Math.sqrt(result.samples));
-  return result.meanReward - baseline.meanReward >= requiredMargin;
+  return simulationValue(result) - simulationValue(baseline) >= requiredMargin;
 }
 
 /** Publicly provable interception of a reported single: the weaker card can be
@@ -1750,7 +1722,7 @@ export function finalizeAiDecision(
         const gain = next.allyExit - first.allyExit + first.enemyExit - next.enemyExit;
         if (gain <= bestGain || !after.simulation || base.simulation.samples !== after.simulation.samples
           || after.simulation.winRate < base.simulation.winRate || after.simulation.doubleWinRate < base.simulation.doubleWinRate
-          || after.simulation.meanReward + 1e-9 < base.simulation.meanReward) continue;
+          || simulationValue(after.simulation) + 1e-9 < simulationValue(base.simulation)) continue;
         const guarded = guard(alternative);
         if (guarded && analysisKey(guarded) === key) {
           selected = guarded;
@@ -1772,7 +1744,7 @@ export function finalizeAiDecision(
     const guarded = guard(alternative);
     const result = resultOf(guarded);
     if (reliablyBetterSimulation(result, baseline)
-      && (!resultOf(selected) || result!.meanReward > resultOf(selected)!.meanReward)) {
+      && (!resultOf(selected) || simulationValue(result!) > simulationValue(resultOf(selected)!))) {
       accepted = [{ rule: 'paired_outcome', priority: AI_POLICY_PRIORITY.paired_outcome,
         from: policyAction(proposed), to: policyAction(alternative) }, ...recent];
       selected = guarded;
