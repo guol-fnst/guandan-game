@@ -650,8 +650,9 @@ export function sampleHiddenHands(
 
 /** A bounded behavioral likelihood, not a hard card constraint. */
 export function behaviorConsistencyWeight(sampled: Card[][], context: AiDecisionContext, level: number): number {
+  const history = context.actionHistory || [];
   const replayHands = sampled.map(cards => [...cards]);
-  for (const action of context.actionHistory || []) {
+  for (const action of history) {
     if (action.action === 'play' && action.pattern) replayHands[action.seatIndex].push(...action.pattern.cards);
   }
   const finished = new Set(replayHands.flatMap((cards, seat) => cards.length ? [] : [seat]));
@@ -660,13 +661,17 @@ export function behaviorConsistencyWeight(sampled: Card[][], context: AiDecision
   let passes = 0;
   let logWeight = 0;
   const wild = (card: Card) => card.rank === level && card.suit === Suit.Heart;
-  for (const action of context.actionHistory || []) {
+  for (const action of history) {
+    // The actor's own cards and finished hands are identical in every deal.
+    // Their behavior must not consume the likelihood floor for hidden seats.
+    const informative = action.seatIndex !== context.selfSeatIndex && sampled[action.seatIndex].length > 0;
     const cards = replayHands[action.seatIndex];
-    const counts = rankCounts(cards);
+
     if (action.action === 'play' && action.pattern) {
       // Repeated needless splits are weaker evidence for that sampled holding.
       // Never penalise a forced reply, direct finish, or preserving a high control.
-      if (action.pattern.type === PatternType.Single && cards.length > 1) {
+      if (informative && action.pattern.type === PatternType.Single && cards.length > 1) {
+        const counts = rankCounts(cards);
         const played = action.pattern.cards[0];
         const looseAlternative = cards.some(card => card.id !== played.id && counts.get(card.rank) === 1
           && !wild(card) && effectiveRank(card.rank, level) < effectiveRank(played.rank, level)
@@ -684,7 +689,8 @@ export function behaviorConsistencyWeight(sampled: Card[][], context: AiDecision
     if (!trick) continue;
     // Passing a teammate is normal. Passing the enemy is soft evidence only
     // when an inexpensive response exists; pairs, bombs and wildcards matter.
-    if (leader >= 0 && leader % 2 !== action.seatIndex % 2) {
+    if (informative && leader >= 0 && leader % 2 !== action.seatIndex % 2) {
+      const counts = rankCounts(cards);
       let easyResponses = 0;
       if (trick.type === PatternType.Single) {
         for (const card of cards) {
@@ -700,7 +706,11 @@ export function behaviorConsistencyWeight(sampled: Card[][], context: AiDecision
         }
       }
       const urgency = replayHands[leader].length <= 2 ? 1.5 : 1;
-      logWeight -= Math.log1p(easyResponses * urgency);
+      // A player able to go out gains nothing by saving a joker. Keep a
+      // small likelihood for tactical passes and mistakes, even here.
+      const missedExit = cards.length === 1 && trick.type === PatternType.Single
+        && effectiveRank(cards[0].rank, level) > effectiveRank(trick.rank, level);
+      logWeight -= missedExit ? Math.log(12) : Math.log1p(easyResponses * urgency);
     }
     passes++;
     const needed = 4 - finished.size - (finished.has(leader) ? 0 : 1);
@@ -1233,7 +1243,15 @@ export async function analyzeDecision(
   const feed = candidates.find(play => play.type === analysis.teamPlan?.feedType);
   const teamActions = (analysis.teamRoutes || []).map(route =>
     candidates.find(play => analysisKey(play) === route.actionKey));
-  for (const play of [candidates[0], ...teamActions, ...routeLeads, ...controls, feed, ...structurallyOrdered]) {
+  // Reserve a comparison slot before similar attacking routes fill the budget.
+  // When both enemies are short, check both counts (including catch-wind).
+  const threats = context.players.filter(p => p.relation === 'opponent' && p.cardCount > 0 && p.cardCount <= 2);
+  const defensiveLead = !last && threats.length ? structurallyOrdered.find(play =>
+    !isBombPattern(play) && threats.every(p => p.cardCount !== play.length)) : undefined;
+  const levelReply = last?.type === PatternType.Single && controls[0]?.rank >= Rank.SmallJoker
+    ? candidates.find(play => play.type === PatternType.Single && play.rank === level
+      && play.cards[0].suit !== Suit.Heart && canBeat(play, last, level)) : undefined;
+  for (const play of [candidates[0], defensiveLead, levelReply, ...teamActions, ...routeLeads, ...controls, feed, ...structurallyOrdered]) {
     if (!play) continue;
     const evidence = analysis.candidates[analysisKey(play)];
     const shape = [play.type, play.rank, evidence?.remainingTurns.turns,
@@ -1247,6 +1265,24 @@ export async function analyzeDecision(
   }
   if (last) roots.push(null);
   if (!roots.length) return finish();
+  const { simulation, results } = await simulateRoutes(hand, roots, last, level, context, knowledge, choose, deadline, options);
+  Object.assign(analysis.simulation, simulation);
+  for (const [root, result] of results) {
+    if (root) analysis.candidates[analysisKey(root)].simulation = result;
+    else analysis.passSimulation = result;
+  }
+  return finish();
+}
+
+/** Evaluate executable choices to the end of the round on identical deals.
+ * Results from separate calls must never be compared as paired samples. */
+export async function simulateRoutes(
+  hand: Card[], roots: Array<CardPattern | null>, last: CardPattern | null, level: number,
+  context: AiDecisionContext, knowledge: PublicKnowledge, choose: ChoosePlay, deadline: number,
+  options: { maxSamples?: number; random?: () => number; generateReplies?: GenerateReplies } = {},
+) {
+  const simulation = { status: 'budget_exhausted', samples: 0 };
+  const results = new Map<CardPattern | null, SampleResult>();
   const objective = aceObjective(level, context);
   const totals = roots.map(() => ({ samples: 0, weight: 0, winRate: 0, doubleWinRate: 0,
     meanReward: 0, aceClearBalance: 0 }));
@@ -1254,11 +1290,14 @@ export async function analyzeDecision(
   // hand. This cache never contains another player's real hand.
   const policyCache = new Map<string, CardPattern | null>();
   const policy: ChoosePlay = (cards, trick, free, currentLevel, state) => {
-    const key = `${cards.map(c => c.id).sort((a, b) => a - b)}|${trick?.type}:${trick?.rank}:${trick?.length}|${state.selfSeatIndex}:${state.lastPlayPlayerIndex}:${state.passCount}|${state.players.map(p => `${p.cardCount}:${p.finishRank}`)}|${JSON.stringify(state.actionHistory)}`;
+    // The pre-decision history is identical for every branch in this call.
+    const suffix = state.actionHistory?.slice(context.actionHistory?.length ?? 0) ?? state.recentActions;
+    const path = suffix.map(a => a.seatIndex + '/' + (a.pattern ? analysisKey(a.pattern) : '-')).join('|');
+    const key = `${cards.map(c => c.id).sort((a, b) => a - b)}|${trick?.type}:${trick?.rank}:${trick?.length}|${state.selfSeatIndex}:${state.lastPlayPlayerIndex}:${state.passCount}|${state.players.map(p => `${p.cardCount}:${p.finishRank}`)}|${path}`;
     if (!policyCache.has(key)) policyCache.set(key, choose(cards, trick, free, currentLevel, state));
     return policyCache.get(key)!;
   };
-  analysis.simulation.status = 'budget_exhausted';
+
   const deals = enumerateHiddenHands(hand, context, knowledge, options.maxSamples ?? 256);
   const sampleLimit = options.maxSamples ?? (deals?.length || 256);
   for (let sample = 0; sample < Math.min(sampleLimit, deals?.length ?? sampleLimit); sample++) {
@@ -1266,18 +1305,18 @@ export async function analyzeDecision(
     if (performance.now() >= deadline) break;
     const sampled = deals ? deals[sample]
       : sampleHiddenHandsWeighted(hand, context, knowledge, level, options.random);
-    if (!sampled) { analysis.simulation.status = 'inconsistent_public_state'; break; }
+    if (!sampled) { simulation.status = 'inconsistent_public_state'; break; }
     const sampleWeight = deals ? dealWeight(sampled, context, level) : 1;
     const replyBranches: Array<ReplyBranch | undefined> = [undefined];
     if (options.generateReplies && context.players.reduce((n, p) => n + p.cardCount, 0) <= 12) {
       replyBranches.push({ mode: 'control', generate: options.generateReplies },
         { mode: 'hold', generate: options.generateReplies });
     }
-    const results = roots.map(root => replyBranches.map(branch =>
+    const batch = roots.map(root => replyBranches.map(branch =>
       rollout(sampled, root, last, level, context, policy, deadline, branch)));
-    if (results.some(outcomes => outcomes.some(result => result === null))) break;
+    if (batch.some(outcomes => outcomes.some(result => result === null))) break;
     // Only complete paired samples count: every candidate faces the same deal.
-    results.forEach((outcomes, index) => {
+    batch.forEach((outcomes, index) => {
       const total = totals[index];
       total.samples++;
       total.weight += sampleWeight;
@@ -1291,15 +1330,15 @@ export async function analyzeDecision(
         if (objective === 'defend' && outcome!.reward === -1) total.aceClearBalance -= weight;
       }
     });
-    analysis.simulation.samples++;
-    analysis.simulation.status = 'sampled';
+    simulation.samples++;
+    simulation.status = 'sampled';
   }
-  if (deals) analysis.simulation.status = analysis.simulation.samples === deals.length
+  if (deals) simulation.status = simulation.samples === deals.length
     ? 'all_deals_policy_rollout' : 'incomplete_enumeration';
   // A lexicographic prefix is not an unbiased sample of possible deals.
-  if (deals && analysis.simulation.samples !== deals.length) {
-    analysis.simulation.samples = 0;
-    return finish();
+  if (deals && simulation.samples !== deals.length) {
+    simulation.samples = 0;
+    return { simulation, results };
   }
   roots.forEach((root, index) => {
     const total = totals[index];
@@ -1307,10 +1346,9 @@ export async function analyzeDecision(
     const result: SampleResult = { samples: total.samples, winRate: total.winRate / total.weight,
       doubleWinRate: total.doubleWinRate / total.weight, meanReward: total.meanReward / total.weight };
     if (objective) result.aceClearBalance = total.aceClearBalance / total.weight;
-    if (root) analysis.candidates[analysisKey(root)].simulation = result;
-    else analysis.passSimulation = result;
+    results.set(root, result);
   });
-  return finish();
+  return { simulation, results };
 }
 
 

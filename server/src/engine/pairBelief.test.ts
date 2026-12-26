@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Rank, Suit, createDeck } from './card';
-import { pairBelief } from './pairBelief';
+import { pairBelief, retentionWeight } from './pairBelief';
 import { generateLegalPlays } from './ai';
 
 const deck = createDeck();
@@ -28,4 +28,14 @@ test('publicly known pairs agree with legal wildcard, level and joker responses'
     assert.equal(belief.beats(Rank.Ace), Number(legal.some(p => p.rank === Rank.Two || p.rank === Rank.SmallJoker)));
     assert.equal(belief.beats(Rank.Two), Number(legal.some(p => p.rank === Rank.SmallJoker)));
   }
+});
+
+test('last-card prior favors controls without excluding low cards or changing pair odds', () => {
+  const card = (rank: Rank) => deck.find(c => c.rank === rank)!;
+  assert.equal(retentionWeight([card(Rank.Three)], Rank.Five), 1);
+  for (const rank of [Rank.Ace, Rank.Five, Rank.SmallJoker, Rank.BigJoker]) {
+    assert.equal(retentionWeight([card(rank)], Rank.Five), 2);
+  }
+  assert.equal(retentionWeight([card(Rank.King)], Rank.Ace), 1);
+  assert.equal(retentionWeight(fives.slice(0, 2), Rank.Five), 4);
 });

@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Card, CardPattern, PatternType, Rank, Suit } from '../../../shared/types';
 import { createDeck } from './card';
-import { openingPlanChoices, compressCandidatesForModel, guaranteedTeamFinish, reliablyBetterSimulation } from './ai';
+import { openingPlanChoices, compressCandidatesForModel, guaranteedTeamFinish, preferPreparedRoute, reliablyBetterSimulation } from './ai';
 import { findBestPlay, generateLegalPlays, findSmartPlay, enforceTeamStrategy, finalizeAiDecision, limitModelCandidates, removeWastefulWildRealizations, groundStrategyPlan, pruneOpeningWildLeads } from './ai';
 import type { DecisionAnalysis } from './aiAnalysis';
 import {
   analyzeDecision, analyzeEndgameRoutes, analysisKey, buildPublicKnowledge, buildTeamRoutes, buildTeamPlan, createTurnEstimator, forecastTrick, forecastTwoTricks, twoTrickExitGain, twoTrickGain,
-  rollout, sampleHiddenHands, sampleHiddenHandsWeighted, enumerateHiddenHands, publicControlEvidence,
+  rollout, simulateRoutes, sampleHiddenHands, sampleHiddenHandsWeighted, enumerateHiddenHands, publicControlEvidence,
   behaviorConsistencyWeight, inferSeatBeliefs, decisionTempo, resourceCost, tailControlCost, improvesTrickRoute,
 } from './aiAnalysis';
 import { llmFindBestPlay, parseDecisionCheck, parseStrategyPlan } from './llmAi';
@@ -2187,4 +2187,54 @@ test('equal upgrade forecasts favor clearing A or stopping a clear, with the pai
   assert.equal(reliablyBetterSimulation(loss, { ...loss, aceClearBalance: -0.5 }), true);
   assert.equal(reliablyBetterSimulation({ ...attack, samples: 7 }, { ...win, samples: 7 }), false);
   assert.equal(reliablyBetterSimulation({ ...attack, samples: 17 }, win), false);
+});
+
+test('a missed final single outweighs old passes without ruling out a joker', () => {
+  const deck = createDeck();
+  const hands = [[deck[0]], [deck[53]], [deck[2]], [deck[3]]];
+  const ctx = contextFor(hands);
+  const lead = generateLegalPlays([deck[10]], Rank.Two)[0];
+  ctx.actionHistory = [
+    { seatIndex: 2, action: 'play', pattern: lead },
+    { seatIndex: 1, action: 'pass' },
+  ];
+  const missed = behaviorConsistencyWeight(hands, ctx, Rank.Two);
+  assert.ok(missed > 0 && missed < 0.1);
+  assert.equal(behaviorConsistencyWeight([hands[0], [deck[5]], hands[2], hands[3]], ctx, Rank.Two), 1);
+  ctx.actionHistory[0].seatIndex = 3;
+  assert.equal(behaviorConsistencyWeight(hands, ctx, Rank.Two), 1);
+});
+
+test('control conservation requires matched evidence and a cheaper intact reply', () => {
+  const deck = createDeck();
+  const hand = [deck[0], deck[53], deck[3]];
+  const [level, joker] = hand.map(card => generateLegalPlays([card], Rank.Two)[0]);
+  const tied = { samples: 16, winRate: 0.5, doubleWinRate: 0, meanReward: 0 };
+  assert.ok(preferPreparedRoute(level, joker, hand, Rank.Two, tied, tied));
+  assert.equal(preferPreparedRoute(level, joker, hand, Rank.Two, tied, { ...tied, samples: 15 }), false);
+  assert.equal(preferPreparedRoute(level, joker, hand, Rank.Two, tied, { ...tied, winRate: 0.6 }), false);
+  const bomb = [...hand, deck[13], deck[26], deck[39]];
+  assert.equal(preferPreparedRoute(level, joker, bomb, Rank.Two, tied, tied), false);
+});
+
+test('paired endgame comparison scores the residual route after taking a queen', async () => {
+  // Rotate the Dec 23 position to seat zero. Pin the three other hands only
+  // in this oracle test to check continuation scoring on the recorded deal.
+  const deck = createDeck();
+  const hands = [[53,0,67,24,103,48,101,3,96], [106,13,26,38,11],
+    [92,78,64,63,34,5,44,98,68,94], [25]].map(ids => ids.map(i => deck[i]));
+  const ctx = contextFor(hands);
+  ctx.lastPlayPlayerIndex = 3;
+  const last = generateLegalPlays([deck[10]], Rank.Two)[0];
+  const knowledge = buildPublicKnowledge(hands[0], ctx)!;
+  knowledge.knownBySeat = [[], ...hands.slice(1)];
+  const [level, joker] = [0, 53].map(i => generateLegalPlays([deck[i]], Rank.Two)[0]);
+  const compare = (deadline: number) => simulateRoutes(hands[0], [level, joker], last,
+    Rank.Two, ctx, knowledge, findBestPlay, deadline);
+  const expired = await compare(0);
+  assert.equal(expired.results.size, 0);
+  const { results, simulation } = await compare(Infinity);
+  assert.equal(simulation.samples, 1);
+  assert.equal(results.get(level)?.winRate, 1);
+  assert.equal(results.get(joker)?.winRate, 0);
 });

@@ -15,6 +15,10 @@ function pairRank(a: Card, b: Card, level: number): Rank | undefined {
 }
 
 export function retentionWeight(cards: Card[], level: number): number {
+  // A lone card is often a retained control. Use a soft prior, so a pass
+  // that would have ended the hand can still outweigh it. Ace is always
+  // strength 14 or higher, even when the current level itself is Ace.
+  if (cards.length === 1 && effectiveRank(cards[0].rank, level) >= Rank.Ace) return 2;
   return cards.length === 2 && pairRank(cards[0], cards[1], level) !== undefined ? PAIR_ODDS : 1;
 }
 

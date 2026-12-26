@@ -11,7 +11,7 @@ import { guaranteedTeamFinish } from './finishPlan';
 import { llmFindBestPlay, normalizeAiSelection, DEFAULT_AI_SELECTION, LOCAL_AI_MODEL, HW_AI_MODEL } from './llmAi';
 import type { AiDecisionContext, AiStrategyPlan } from './llmAi';
 import { analyzeDecision, analyzeEndgameRoutes, analysisKey, buildPublicKnowledge, buildTeamPlan, buildTeamRoutes, createTurnEstimator, forecastTrick, forecastTwoTricks, twoTrickGain, decisionTempo, enforceReportedNextPlayerMaximum, passPosition, publicControlEvidence, rankBombChanges, resourceCost, tailControlCost } from './aiAnalysis';
-import { improvesTrickRoute, LOCAL_ACTION_LIMIT } from './aiAnalysis';
+import { simulateRoutes, improvesTrickRoute, LOCAL_ACTION_LIMIT } from './aiAnalysis';
 import type { DecisionAnalysis, SampleResult, TeamPlan, PublicKnowledge } from './aiAnalysis';
 
 export { enforceReportedNextPlayerMaximum, passPosition } from './aiAnalysis';
@@ -961,7 +961,7 @@ function blocksReportedSingle(
 // Higher priority rules run before lower ones. Each rule's conditions retain
 // its defence/team exceptions; paired evidence only selects guarded actions.
 export const AI_POLICY_PRIORITY = {
-  deny_feed: 780, full_bomb: 780, model_forecast: 45, finish: 1000, opening_resource: 900, ready_exit: 800, bomb_structure: 790,
+  deny_feed: 780, full_bomb: 780, model_forecast: 45, model_endgame: 50, finish: 1000, opening_resource: 900, ready_exit: 800, bomb_structure: 790,
   reported_defence: 780, partner_cooperation: 770, proven_control: 760,
   endgame_control: 780, economy: 100, control_spend: 100, continuation: 90, urgent_interception: 780, deny_double_win: 780, paired_outcome: 50, team_trick: 45, team_lead: 60, two_tricks: 45, two_trick_position: 45, team_baseline: 45, last_defender: 780,
 } as const;
@@ -1782,6 +1782,7 @@ export interface AiDecisionTrace {
   corrections?: AiPolicyCorrection[];
   trickSamples?: number;
   twoTrickSamples?: number;
+  modelEndgame?: { samples: number; localValue: number; modelValue: number };
   modelForecast?: { samples: number; localExit: number; localEnemyExit: number;
     modelExit: number; modelEnemyExit: number };
   rankBombChanges?: ReturnType<typeof rankBombChanges>;
@@ -1791,6 +1792,21 @@ export interface AiDecisionTrace {
 export interface DecisionOptions {
   useModel?: boolean;
   onLocalReady?: (action: CardPattern | null) => void;
+}
+
+// A joker may be the only way to stop a short opponent. Require paired
+// evidence before conserving it, and never spend a wild or break a bomb
+// merely because its printed rank looks cheaper.
+export function preferPreparedRoute(
+  prepared: CardPattern, proposal: CardPattern, hand: Card[], level: number,
+  local: SampleResult, model: SampleResult,
+): boolean {
+  if (reliablyBetterSimulation(local, model)) return true;
+  return local.samples >= 16 && local.samples === model.samples
+    && prepared.type === PatternType.Single && proposal.type === PatternType.Single
+    && isJoker(proposal.cards[0]) && !isJoker(prepared.cards[0])
+    && controlResourceCost(prepared, hand, level) < controlResourceCost(proposal, hand, level)
+    && local.winRate >= model.winRate && simulationValue(local) >= simulationValue(model);
 }
 
 export async function findSmartPlay(
@@ -2150,6 +2166,7 @@ export async function findSmartPlay(
         // Compare the two executable actions on identical public-information
         // deals, without delaying the watchdog's prepared local decision.
         let modelForecast: AiDecisionTrace['modelForecast'];
+        let modelEndgame: AiDecisionTrace['modelEndgame'];
         const outcome = (play: CardPattern | null) => play
           ? analysis.candidates[key(play)]?.simulation : analysis.passSimulation;
         if (!override && context && key(final) !== key(prepared)
@@ -2158,7 +2175,31 @@ export async function findSmartPlay(
           && !reliablyBetterSimulation(outcome(final), outcome(prepared))
           && context.players.reduce((sum, p) => sum + p.cardCount, 0) <= 32
           && context.players.some(p => p.relation !== 'self' && p.finishRank === null && p.cardCount <= 5)) {
-          const forecast = await forecastTwoTricks(hand, [prepared, final], isFreePlay ? null : lastPattern,
+          const started = performance.now();
+          const target = isFreePlay ? null : lastPattern;
+          // A two-trick horizon can miss the loss of the last control card
+          // or a catch-wind after the first opponent finishes. Allow up to 480 ms
+          // for paired full continuations, yielding between deals.
+          const exposesExit = (play: CardPattern) => context.players.some(p =>
+            p.relation === 'opponent' && p.cardCount <= 2 && p.cardCount === play.length);
+          if (prepared && final && (final.cards.some(isJoker)
+            || (isFreePlay && (exposesExit(final) || exposesExit(prepared))))) {
+            const knowledge = buildPublicKnowledge(hand, context);
+            if (knowledge) {
+              const { results } = await simulateRoutes(hand, [prepared, final], target, currentLevel,
+                context, knowledge, findBestPlay, started + 480, { maxSamples: 32 });
+              const a = results.get(prepared), b = results.get(final);
+              if (a && b && a.samples >= 8) {
+                modelEndgame = { samples: a.samples, localValue: simulationValue(a), modelValue: simulationValue(b) };
+                if (preferPreparedRoute(prepared, final, hand, currentLevel, a, b)) {
+                  corrections = [...corrections, { rule: 'model_endgame', priority: AI_POLICY_PRIORITY.model_endgame,
+                    from: policyAction(final), to: policyAction(prepared) }];
+                  final = prepared;
+                }
+              }
+            }
+          }
+          const forecast = modelEndgame ? undefined : await forecastTwoTricks(hand, [prepared, final], target,
             currentLevel, context, findBestPlay, performance.now() + 180);
           const a = forecast?.[key(prepared)], b = forecast?.[key(final)];
           if (a && b) {
@@ -2179,7 +2220,7 @@ export async function findSmartPlay(
         // model omitted a plan. Model prose is never evidence of retained cards.
         const grounded = groundStrategyPlan(hand, allPlays, final, analysis);
         if (grounded) onPlan?.(grounded);
-        onDecision?.({ ...executedEvidence(final), modelForecast, divergence: divergence(final, llmResult), source: model === primary ? 'primary' : 'backup', model: model.model, routes: routeGoals(final), corrections,
+        onDecision?.({ ...executedEvidence(final), modelForecast, modelEndgame, divergence: divergence(final, llmResult), source: model === primary ? 'primary' : 'backup', model: model.model, routes: routeGoals(final), corrections,
           trickSamples: analysis.trickForecast?.[key(final)]?.samples,
           corrected: (final ? analysisKey(final) : 'PASS') !== (llmResult ? analysisKey(llmResult) : 'PASS') });
         return final;
