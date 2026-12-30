@@ -189,3 +189,35 @@ test('the next opponent reporting one changes an ordinary low follow to a blocki
   assert.equal(orderHintPlays(options, hand, 2, false)[0].rank, 4);
   assert.equal(orderHintPlays(options, hand, 2, false, options, [], context)[0].rank, 16);
 });
+
+test('lead the intact five kings before the last jack and keep the entire hint cycle', t => {
+  const deck = createDeck();
+  const hand = [...deck.filter(c => c.rank === 13).slice(0, 5), deck[9]];
+  const room = hintRoom(hand, []);
+  t.after(() => room.clearPlayers());
+  room.state!.currentLevel = 14;
+  const first = room.requestHint('p0')!.cards;
+  assert.equal(first.length, 5);
+  assert.ok(first.every(c => c.rank === 13));
+  const next = room.requestHint('p0', first.map(c => c.id))!.cards;
+  assert.notDeepEqual(next, first);
+  assert.equal(room.requestHint('p3'), null);
+  assert.equal(room.playCards('p0', first).success, true);
+  assert.deepEqual(room['replayHints'], [{ actionNumber: 1, seatIndex: 0, requests: 2,
+    first: first.map(c => c.id), last: next.map(c => c.id) }]);
+  const actual = room['publicActionHistory'][0];
+  assert.equal(actual.pattern?.length, 5);
+  assert.ok(!('hints' in actual));
+});
+
+test('a later two-card opponent also makes a loose single preferable to feeding a pair', () => {
+  const hand = [10, 23, 7, 20, 6, 19, 4].map(i => createDeck()[i]);
+  const options = generateLegalPlays(hand, 2);
+  const ctx = {
+    selfSeatIndex: 0, partnerSeatIndex: 2, lastPlayPlayerIndex: -1, roundNumber: 1,
+    teamLevels: [2, 2] as [number, number], leadingTeam: 0 as const, recentActions: [],
+    players: [7,19,5,2].map((cardCount, seatIndex) => ({ seatIndex, cardCount, finishRank: null,
+      relation: (['self','opponent','partner','opponent'] as const)[seatIndex] })),
+  };
+  assert.equal(orderHintPlays(options, hand, 2, true, options, [], ctx)[0].rank, 6);
+});

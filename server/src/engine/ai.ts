@@ -1188,6 +1188,32 @@ function planControlSpend(
   }
 }
 
+// Do not spend half of a ready high pair just to move the lead across
+// the table. A partner who already passed, or cannot answer before the
+// trick closes, provides no cover. Require positive evidence of cover.
+function partnerCanCoverPair(
+  play: CardPattern, last: CardPattern, hand: Card[], level: number,
+  ctx: AiDecisionContext, analysis: DecisionAnalysis,
+): boolean {
+  if (last.type !== PatternType.Single || play.type !== PatternType.Single
+    || hand.length !== 2 || hand[0].rank !== hand[1].rank
+    || !(isJoker(hand[0]) || hand[0].rank === level)
+    || !passPosition(ctx, last).partnerMayRespond
+    || ctx.lastPlayPlayerIndex === ctx.partnerSeatIndex
+    || materiallyBetterSimulation(play, null, analysis)
+    || publicControlEvidence(play, hand, level, ctx)?.unbeatable) return false;
+  const hold = analysis.trickForecast?.PASS;
+  const spend = analysis.trickForecast?.[analysisKey(play)];
+  if (!hold || !spend || hold.samples < 8 || hold.samples !== spend.samples
+    || hold.partnerAhead < 0.75 || hold.enemyExit > spend.enemyExit
+    || hold.teamAhead < spend.teamAhead || hold.allyExit < spend.allyExit) return false;
+  // With a reported opponent, do not yield on the short forecast alone.
+  if (!ctx.players.some(p => p.relation === 'opponent' && p.finishRank === null && p.cardCount <= 2)) return true;
+  const pass = analysis.passSimulation, reply = analysis.candidates[analysisKey(play)]?.simulation;
+  return !!pass && !!reply && pass.samples >= 8 && pass.samples === reply.samples
+    && pass.winRate >= reply.winRate && simulationValue(pass) >= simulationValue(reply);
+}
+
 /** Enforced for both LLM replies and local fallback; explanations alone cannot
  * authorize overtaking the partner or spending a stronger equivalent group. */
 export function enforceTeamStrategy(
@@ -1207,6 +1233,9 @@ export function enforceTeamStrategy(
   if (finish) return changed(proposed, finish, 'finish');
   if (!proposed) {
     return null;
+  }
+  if (!free && last && context && analysis && partnerCanCoverPair(proposed, last, hand, level, context, analysis)) {
+    return changed(proposed, null, 'partner_cooperation');
   }
   const control = improveEndgameControl(proposed, candidates, hand, last, free, level, context, analysis);
   if (control !== proposed) return changed(proposed, control, 'endgame_control');
@@ -1438,36 +1467,47 @@ export function enforceTeamStrategy(
   const reportAdjusted = enforceNextPlayerReport(proposed, candidates, level, context, hand);
   if (!reportAdjusted) return null;
   const nextSeat = context ? (context.selfSeatIndex + 1) % 4 : -1;
+  // Even the strongest single may expose a reported opponent. Switch
+  // shapes only when the alternative preserves tempo and the simulation
+  // actually measured fewer immediate exits on the same deals.
+  if (free && context && analysis && reportAdjusted.type === PatternType.Single
+    && context.players.some(p => p.relation === 'opponent' && p.finishRank === null && p.cardCount === 1)) {
+    const before = analysis.candidates[analysisKey(reportAdjusted)];
+    const risk = before?.replyFinishRisk;
+    if (before?.remainingTurns.exact && !before.endgameRoute?.controlProven
+      && risk && risk.samples >= 8 && risk.rate >= 0.5) {
+      const group = candidates.find(play => {
+        if (play.length <= 1 || isBombPattern(play) || controlResourceCost(play, hand, level) > 0
+          || context.players.some(p => p.relation === 'opponent' && p.cardCount === play.length)) return false;
+        const after = analysis.candidates[analysisKey(play)];
+        return after?.remainingTurns.exact && after.remainingTurns.turns <= before.remainingTurns.turns
+          && after.replyFinishRisk?.samples === risk.samples && after.replyFinishRisk.rate === 0
+          && !materiallyBetterSimulation(reportAdjusted, play, analysis);
+      });
+      if (group) return changed(proposed, group, 'reported_defence');
+    }
+  }
   if (free && reportAdjusted.type === PatternType.Pair && context && analysis
-    && context.players.some(p => p.seatIndex === nextSeat && p.relation === 'opponent'
-      && p.finishRank === null && p.cardCount === 2)
     && !context.players.some(p => p.relation === 'opponent' && p.finishRank === null && p.cardCount === 1)) {
     const pair = reportAdjusted;
     const afterPair = analysis.candidates[analysisKey(pair)];
     const knowledge = buildPublicKnowledge(hand, context);
-    const canExit = () => {
-      if (!knowledge) return false;
-      const known = knowledge.knownBySeat[nextSeat];
-      const elsewhere = new Set(knowledge.knownBySeat.flatMap((cards, seat) => seat === nextSeat ? [] : cards)
-        .map(card => card.id));
-      const pool = knowledge.unseen.filter(card => !elsewhere.has(card.id));
-      // Only two cards can belong to this seat. A wild can complete an
-      // ordinary pair, while joker pairs require two natural jokers.
-      const matches = (a: Card, b: Card) => {
-        if (a.rank === b.rank) return effectiveRank(a.rank, level) > effectiveRank(pair.rank, level);
-        const natural = isWildCard(a, level) ? b : isWildCard(b, level) ? a : undefined;
-        return natural && !isJoker(natural) && effectiveRank(natural.rank, level) > effectiveRank(pair.rank, level);
-      };
-      if (known.length === 2) return matches(known[0], known[1]);
-      return (known.length ? known : pool).some(a => pool.some(b => a.id !== b.id && matches(a, b)));
-    };
-    // A single prevents an immediate two-card exit. Allow one extra turn
-    // for splitting a pair while preserving bombs and measured team results.
-    if (afterPair?.remainingTurns.exact && canExit()) {
+    const threats = context.players.filter(p => p.relation === 'opponent' && p.finishRank === null
+      && p.cardCount === 2 && knowledge && (pairBelief(knowledge, p.seatIndex, level)?.beats(pair.rank) ?? 0) > 0);
+    const direct = threats.some(p => p.seatIndex === nextSeat);
+    // A later opponent can still go out after intervening passes. Only
+    // divert to a loose single of equal tempo when that seat is farther away.
+    if (afterPair?.remainingTurns.exact && threats.length && !afterPair.endgameRoute?.controlProven) {
       const single = candidates.find(play => {
         if (play.type !== PatternType.Single || controlResourceCost(play, hand, level) > controlResourceCost(pair, hand, level)
           || rankBombChanges(hand, play).some(change => change.after < 4)) return false;
         const after = analysis.candidates[analysisKey(play)];
+        if (!direct && (!after?.replyFinishRisk || !afterPair.replyFinishRisk
+          || after.replyFinishRisk.samples !== afterPair.replyFinishRisk.samples
+          || hand.filter(c => c.rank === play.rank).length !== 1
+          || after.remainingTurns.turns > afterPair.remainingTurns.turns
+          || materiallyBetterSimulation(pair, play, analysis)
+          || afterPair.replyFinishRisk.rate <= after.replyFinishRisk.rate)) return false;
         return after?.remainingTurns.exact && after.remainingTurns.turns <= afterPair.remainingTurns.turns + 1
           && !(analysis.simulation.status === 'all_deals_policy_rollout' && materiallyBetterSimulation(pair, play, analysis));
       });
@@ -1798,12 +1838,12 @@ export interface DecisionOptions {
 // evidence before conserving it, and never spend a wild or break a bomb
 // merely because its printed rank looks cheaper.
 export function preferPreparedRoute(
-  prepared: CardPattern, proposal: CardPattern, hand: Card[], level: number,
+  prepared: CardPattern | null, proposal: CardPattern | null, hand: Card[], level: number,
   local: SampleResult, model: SampleResult,
 ): boolean {
   if (reliablyBetterSimulation(local, model)) return true;
   return local.samples >= 16 && local.samples === model.samples
-    && prepared.type === PatternType.Single && proposal.type === PatternType.Single
+    && prepared?.type === PatternType.Single && proposal?.type === PatternType.Single
     && isJoker(proposal.cards[0]) && !isJoker(prepared.cards[0])
     && controlResourceCost(prepared, hand, level) < controlResourceCost(proposal, hand, level)
     && local.winRate >= model.winRate && simulationValue(local) >= simulationValue(model);
@@ -1904,7 +1944,9 @@ export async function findSmartPlay(
     currentLevel, context, findBestPlay, { generateReplies: generateLegalPlays },
   );
   analysis.openingPlans = openingPlans.map(analysisKey);
-  if (context && analysis.simulation.samples < 8) {
+  const highPairReply = !isFreePlay && lastPattern?.type === PatternType.Single && hand.length === 2
+    && hand[0].rank === hand[1].rank && (isJoker(hand[0]) || hand[0].rank === currentLevel);
+  if (context && (analysis.simulation.samples < 8 || highPairReply)) {
     analysis.trickForecast = largeDeal ? earlyForecast : forecastTrick(hand, legalPlays, isFreePlay ? null : lastPattern,
       currentLevel, context, generateLegalPlays, performance.now() + 150);
   }
@@ -2173,17 +2215,25 @@ export async function findSmartPlay(
           && final?.length !== hand.length && !analysis.candidates[key(final)]?.endgameRoute?.controlProven
           && !corrections.some(c => ['deny_feed', 'full_bomb', 'deny_double_win', 'last_defender'].includes(c.rule))
           && !reliablyBetterSimulation(outcome(final), outcome(prepared))
-          && context.players.reduce((sum, p) => sum + p.cardCount, 0) <= 32
+          && context.players.reduce((sum, p) => sum + p.cardCount, 0) <= 36
           && context.players.some(p => p.relation !== 'self' && p.finishRank === null && p.cardCount <= 5)) {
           const started = performance.now();
           const target = isFreePlay ? null : lastPattern;
           // A two-trick horizon can miss the loss of the last control card
           // or a catch-wind after the first opponent finishes. Allow up to 480 ms
           // for paired full continuations, yielding between deals.
-          const exposesExit = (play: CardPattern) => context.players.some(p =>
-            p.relation === 'opponent' && p.cardCount <= 2 && p.cardCount === play.length);
-          if (prepared && final && (final.cards.some(isJoker)
-            || (isFreePlay && (exposesExit(final) || exposesExit(prepared))))) {
+          const costly = (play: CardPattern | null) => play && (isBombPattern(play)
+            || play.cards.some(c => isJoker(c) || c.rank === currentLevel));
+          const exposesExit = (play: CardPattern | null) => play && context.players.some(p =>
+            p.relation === 'opponent' && p.finishRank === null && p.cardCount <= 2 && p.cardCount === play.length);
+          // Keep the existing two-trick recapture test when it specifically
+          // measures the danger of losing a lone joker to a higher one.
+          const jokerTrap = !prepared && final && target
+            && preserveJoker(final, target, hand, currentLevel, context, analysis);
+          const contestedPass = !jokerTrap && (!prepared || !final) && context.players.some(p =>
+            p.relation === 'opponent' && p.finishRank === null && p.cardCount <= 2);
+          if (contestedPass || (prepared && final && (costly(final) || costly(prepared)
+            || (isFreePlay && (exposesExit(final) || exposesExit(prepared)))))) {
             const knowledge = buildPublicKnowledge(hand, context);
             if (knowledge) {
               const { results } = await simulateRoutes(hand, [prepared, final], target, currentLevel,
@@ -2205,10 +2255,9 @@ export async function findSmartPlay(
           if (a && b) {
             modelForecast = { samples: a.samples, localExit: a.allyExit, localEnemyExit: a.enemyExit,
               modelExit: b.allyExit, modelEnemyExit: b.enemyExit };
-            const saveJoker = !prepared && final && lastPattern && !isFreePlay
+            const saveJoker = jokerTrap
               && a.allyExit >= b.allyExit && (a.enemyExit < b.enemyExit
-                || (a.enemyExit === b.enemyExit && a.retainedLead >= b.retainedLead))
-              && preserveJoker(final, lastPattern, hand, currentLevel, context, analysis);
+                || (a.enemyExit === b.enemyExit && a.retainedLead >= b.retainedLead));
             if (twoTrickGain(b, a) > 0 || saveJoker) {
               corrections = [...corrections, { rule: 'model_forecast', priority: AI_POLICY_PRIORITY.model_forecast,
                 from: policyAction(final), to: policyAction(prepared) }];

@@ -12,6 +12,7 @@ test('completed replay survives memory changes and preserves separate rounds', (
       roomId: 'test-room', roundNumber: 1, level: 2,
       players: [{ id: 'p1', name: '玩家', seatIndex: 0 }],
       actions: [{ seatIndex: 0, action: 'pass' }],
+      hints: [{ actionNumber: 1, seatIndex: 0, requests: 2, first: [10], last: [23] }],
       result: { replay: ['本局级牌：2', '玩家：♠Q ♥Q ♣Q', '玩家：不出'],
         rankings: [{ playerId: 'p1', rank: 1 }], winnerTeam: 0, loserTeam: 1, winnerLevelDelta: 3 },
     };

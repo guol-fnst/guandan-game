@@ -7,7 +7,7 @@ import type { AiDecisionContext } from './llmAi';
 const MAX_CONTROL_CHECKS = 500_000;
 
 /**
- * After first place is settled, lock the next place for our side. Return null
+ * Lock first place or the next available place for our side. Return null
  * for a winning pass, undefined when the regular policy still needs to decide.
  */
 export function guaranteedTeamFinish(
@@ -18,7 +18,9 @@ export function guaranteedTeamFinish(
   const partnerOut = context.players.some(p => p.relation === 'partner' && p.finishRank !== null);
   const defending = context.players.some(p => p.relation === 'opponent' && p.finishRank === 1);
   const partnerLed = last !== null && context.lastPlayPlayerIndex === context.partnerSeatIndex;
-  if (!partnerOut && !defending) return;
+  // Before anyone finishes, limit the synchronous search to short hands.
+  // Preserve the existing long-chain solver for securing the next place.
+  if (!partnerOut && !defending && hand.length > 12) return;
 
   const whole = all.filter(p => p.length === hand.length);
   const finish = whole.find(p => canBeat(p, last, level));

@@ -2238,3 +2238,64 @@ test('paired endgame comparison scores the residual route after taking a queen',
   assert.equal(results.get(level)?.winRate, 1);
   assert.equal(results.get(joker)?.winRate, 0);
 });
+
+test('before first place, prove the five kings plus jack route against all public replies', async () => {
+  const { hand, ctx } = residualDeal([11,24,50,78,91,9], [[14],[7,7,6,6],[12,11,6,4,4]]);
+  const all = generateLegalPlays(hand, Rank.Ace);
+  const first = guaranteedTeamFinish(hand, null, Rank.Ace, ctx, all);
+  assert.equal(first?.type, PatternType.Bomb5);
+  assert.equal(hand.filter(c => !first!.cards.includes(c))[0].rank, Rank.Jack);
+  const decision = await findSmartPlay(hand, null, true, Rank.Ace, ctx, undefined, undefined, trace => {
+    assert.deepEqual(trace.routes, ['guaranteed_team_finish']);
+  }, { useModel: false });
+  assert.equal(decision?.type, PatternType.Bomb5);
+  const incomplete = { ...ctx, actionHistory: ctx.actionHistory!.slice(1) };
+  assert.equal(guaranteedTeamFinish(hand, null, Rank.Ace, incomplete, all), undefined);
+});
+
+test('keep a ready joker pair only with measured partner cover and a live response', () => {
+  const { hand, ctx } = residualDeal([52,106], [[16,8,9],[12,13,16],[7]]);
+  ctx.lastPlayPlayerIndex = 3;
+  const last = generateLegalPlays([createDeck()[5]], 7)[0];
+  const reply = generateLegalPlays(hand, 7).find(p => p.type === PatternType.Single)!;
+  const key = analysisKey(reply);
+  const outcome = { samples: 16, winRate: 0.6, doubleWinRate: 0, meanReward: 0.25 };
+  const forecast = { samples: 8, teamAhead: 0.875, partnerAhead: 0.875, allyExit: 0, enemyExit: 0 };
+  const analysis: DecisionAnalysis = {
+    handTurns: { turns: 1, exact: true }, candidates: { [key]: {
+      remainingTurns: { turns: 1, exact: true }, simulation: outcome } },
+    simulation: { status: 'sampled', samples: 16, elapsedMs: 1 },
+    passSimulation: outcome, trickForecast: { PASS: forecast, [key]: { ...forecast, partnerAhead: 0 } },
+  };
+  const decide = () => enforceTeamStrategy(reply, [reply], hand, last, false, 7, ctx, analysis);
+  assert.equal(decide(), null);
+  forecast.partnerAhead = 0.25;
+  assert.equal(decide(), reply);
+  forecast.partnerAhead = 1;
+  ctx.lastPlayPlayerIndex = 1;
+  ctx.passCount = 2;
+  assert.equal(decide(), reply);
+});
+
+test('change lead shape against a reported seat only with matched risk and equal tempo', () => {
+  const { hand, ctx } = residualDeal([10,23,7,20,6,19,4], [[3,5,6,7,8], [3,4,8], [13,13]]);
+  const legal = generateLegalPlays(hand, 2);
+  const single = legal.find(p => p.type === PatternType.Single && p.rank === 6)!;
+  const pair = legal.find(p => p.type === PatternType.Pair && p.rank === 8)!;
+  const entry = (rate: number) => ({ remainingTurns: { exact: true, turns: 3 },
+    replyFinishRisk: { samples: 8, rate } });
+  const loose = entry(0), grouped = entry(0.25);
+  const analysis: DecisionAnalysis = { handTurns: { exact: true, turns: 4 },
+    simulation: { status: 'not_endgame', samples: 0, elapsedMs: 0 },
+    candidates: { [analysisKey(single)]: loose, [analysisKey(pair)]: grouped } };
+  const decide = (p: CardPattern) => enforceTeamStrategy(p, [single,pair], hand, null, true, 2, ctx, analysis);
+  assert.equal(decide(pair), single);
+  loose.replyFinishRisk.samples = 4;
+  assert.equal(decide(pair), pair);
+  ctx.players[3].cardCount = 1;
+  loose.replyFinishRisk = { samples: 8, rate: 0.75 };
+  grouped.replyFinishRisk.rate = 0;
+  assert.equal(decide(single), pair);
+  grouped.remainingTurns.turns++;
+  assert.equal(decide(single), single);
+});

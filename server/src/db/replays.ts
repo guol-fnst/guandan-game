@@ -3,7 +3,17 @@ import path from 'node:path';
 import type { RoundResult } from '../../../shared/types';
 import type { AiRecentAction } from '../engine/llmAi';
 
+/** Server-only. actionNumber is one-based, including passes, like the decision log. */
+export interface ReplayHint {
+  actionNumber: number;
+  seatIndex: number;
+  requests: number;
+  first: number[];
+  last: number[];
+}
+
 export interface SavedReplay {
+  hints?: ReplayHint[];
   roomId: string;
   roundNumber: number;
   level: number;

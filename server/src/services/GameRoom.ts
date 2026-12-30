@@ -13,7 +13,7 @@ import { hintKey, orderHintPlays } from '../engine/hints';
 import type { AiDecisionContext, AiRecentAction, AiStrategyPlan, AiStrategyMemory } from '../engine/llmAi';
 import { DEFAULT_AI_SELECTION } from '../engine/llmAi';
 import { recordAiDecision } from '../engine/aiTelemetry';
-import { saveRoundReplay } from '../db/replays';
+import { saveRoundReplay, type ReplayHint } from '../db/replays';
 import { arrangeHand } from '../engine/arrangeHand';
 
 const MAX_PLAYERS = 4;
@@ -35,6 +35,7 @@ export class GameRoom {
   currentLevel: number = Rank.Two;
   turnTimer: ReturnType<typeof setTimeout> | null = null;
   private turnGeneration = 0;
+  private replayHints: ReplayHint[] = [];
   private hintCycle?: { key: string; cards: Card[][]; indices: Map<string, number> };
   private preparedPlay: CardPattern | null | undefined;
   recentActions: AiRecentAction[] = [];
@@ -255,6 +256,7 @@ export class GameRoom {
     this.rankings = [];
     this.recentActions = [];
     this.publicActionHistory = [];
+    this.replayHints = [];
     this.roundReplay = [];
 
     this.reportedCounts.clear();
@@ -323,7 +325,19 @@ export class GameRoom {
     if (!this.state || this.state.phase !== GamePhase.Playing) return null;
     const playerIdx = this.players.findIndex(player => player.id === playerId);
     if (playerIdx < 0 || playerIdx !== this.state.currentPlayerIndex) return null;
-    return { cards: this.getHintCards(playerId, currentCardIds) };
+    const cards = this.getHintCards(playerId, currentCardIds);
+    // One bounded record per turn. The corresponding replay action contains
+    // the actual play/pass. Never feed private suggestions to other seats.
+    const actionNumber = this.publicActionHistory.length + 1;
+    const ids = cards.map(c => c.id);
+    const prior = this.replayHints.at(-1);
+    if (prior?.actionNumber === actionNumber && prior.seatIndex === playerIdx) {
+      prior.requests++;
+      prior.last = ids;
+    } else {
+      this.replayHints.push({ actionNumber, seatIndex: playerIdx, requests: 1, first: ids, last: ids });
+    }
+    return { cards };
   }
 
   getHintCards(playerId: string, currentCardIds: number[] = []): Card[] {
@@ -342,7 +356,7 @@ export class GameRoom {
       const legal = isFreePlay ? all : all.filter(p => canBeat(p, lastPlay, currentLevel));
       const groups = legal.length > 1 ? arrangeHand(hand, currentLevel, all) : [];
       const cards = orderHintPlays(legal, hand, currentLevel, isFreePlay, all, groups,
-        this.getAiDecisionContext(playerIdx)).map(p => p.cards);
+        this.getAiDecisionContext(playerIdx), lastPlay).map(p => p.cards);
       const indices = new Map(cards.map((set, i) => [hintKey(set.map(c => c.id)), i]));
       this.hintCycle = { key, cards, indices };
     }
@@ -365,6 +379,7 @@ export class GameRoom {
     this.rankings = [];
     this.recentActions = [];
     this.publicActionHistory = [];
+    this.replayHints = [];
 
     for (let i = 0; i < MAX_PLAYERS; i++) {
       const player = this.players[i];
@@ -1016,7 +1031,7 @@ export class GameRoom {
       saveRoundReplay({
         roomId: this.id, roundNumber: this.roundNumber, level: playedLevel,
         players: this.players.map((player, seatIndex) => ({ id: player.id, name: player.name, seatIndex })),
-        actions: this.publicActionHistory, result,
+        actions: this.publicActionHistory, result, hints: this.replayHints,
       });
     } catch (error) {
       console.error('Failed to save round replay:', error);
